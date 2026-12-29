@@ -36,14 +36,33 @@
 
 ---
 
-## Quick start
+## Installation
 
-One Python file, standard library only — nothing to install besides Python 3.10+.
+Requires Python 3.10+. The tool itself is a single standard-library-only file —
+no runtime dependencies on any platform.
 
 ```bash
-git clone https://github.com/BlackPool25/sharechat2md.git
-ln -s "$PWD/sharechat2md/sharechat2md.py" ~/.local/bin/sharechat2md   # or copy the single file anywhere on your PATH
+# Recommended: isolated app install (Linux, macOS, Windows PowerShell alike)
+pipx install git+https://github.com/BlackPool25/sharechat2md.git
+# or: uv tool install git+https://github.com/BlackPool25/sharechat2md.git
 
+# Or into the current venv / environment:
+python -m pip install git+https://github.com/BlackPool25/sharechat2md.git
+
+# From a clone:
+git clone https://github.com/BlackPool25/sharechat2md.git
+python -m pip install .          # or: uv tool install .
+```
+
+This puts a `sharechat2md` command on your PATH (`sharechat2md.exe` on Windows).
+Upgrade with the same installer (`pipx upgrade sharechat2md`,
+`uv tool upgrade sharechat2md`, or re-run the pip command) and uninstall with
+`pipx uninstall sharechat2md` / `uv tool uninstall sharechat2md` / `pip uninstall sharechat2md`.
+No-install alternative: copy `sharechat2md.py` anywhere and run it with Python 3.
+
+## Quick start
+
+```bash
 sharechat2md "https://chatgpt.com/share/feacac46-4201-48c5-9fb6-e3109475c8c8"
 # wrote paris-trip-deals-inquiry.md
 
@@ -246,11 +265,13 @@ content types: [`docs/providers.md`](docs/providers.md).
 ```bash
 python3 -m unittest discover -s tests -v   # offline suite, no network
 python3 -m py_compile sharechat2md.py
+uv build                                    # or: python -m build  → dist/ sdist + wheel
 ```
 
 ```
 sharechat2md/
 ├── sharechat2md.py     # the whole tool — stdlib-only, single file
+├── pyproject.toml      # packaging (pip/uv/pipx install, console entry point)
 ├── tests/              # offline parser/renderer/asset tests with synthetic fixtures
 ├── docs/
 │   └── providers.md    # payload reference & extension guide
