@@ -463,6 +463,8 @@ def _conversation(
                 all_findings.append({"code": "asset_without_url", "message": f"attachment '{att.get('name')}' has no public URL (ref: {att.get('ref')})"})
         if re.search(r"_\[[^\]]*part[^\]]*\]", str(msg.get("content") or "")):
             all_findings.append({"code": "unknown_content_block", "message": f"unknown content block kept as placeholder in {msg.get('role')} message {msg.get('id')}"})
+        if re.search(r"<(box|Chart|AsyncImage|grid-item|table-cell)\b", str(msg.get("content") or "")):
+            all_findings.append({"code": "unmodelled_visual_markup", "message": f"visual widget markup remained after conversion in {msg.get('role')} message {msg.get('id')}"})
     return {
         "schema_version": SCHEMA_VERSION,
         "service": service,
@@ -682,6 +684,105 @@ def _replace_chatgpt_references(text: str, references: Any) -> str:
     return _apply_chatgpt_references(text, references)[0]
 
 
+_VISUAL_TAGS = {"box", "row", "col", "stack", "grid", "grid-item", "table", "table-row", "table-cell", "list", "list-item", "text", "title", "badge", "icon", "divider", "link", "entity", "cite", "chart", "asyncimage", "asyncimagegroup"}
+
+
+def _chatgpt_visual_markup_to_md(text: str) -> str:
+    """Convert ChatGPT visual-widget markup to readable Markdown.
+
+    Assistant answers can embed UI widgets (<box>/<text>/<badge>/<grid>/…)
+    instead of plain Markdown. Unwrap containers, rebuild simple tables and
+    lists, turn charts into headed tables, and degrade image-by-query widgets
+    (which carry no URL in the share payload) to explicit placeholders.
+    Unknown leftovers are swept so no widget tags leak into the output.
+    """
+    if "<" not in text:
+        return text
+    result = text
+
+    def image_note(query: str) -> str:
+        query = " ".join(query.split())
+        return f"🖼️ Image: “{query}” (no public URL in share payload)" if query else "🖼️ Image (no public URL in share payload)"
+
+    def group_repl(match: "re.Match[str]") -> str:
+        queries = re.findall(r'"([^"]+)"', match.group(1))
+        return "\n\n" + "\n\n".join(image_note(q) for q in queries) + "\n\n" if queries else "\n\n"
+
+    result = re.sub(r"<AsyncImageGroup\b[^>]*?query=\{\[(.*?)\]\}[^>]*/>", group_repl, result, flags=re.S)
+
+    def image_repl(match: "re.Match[str]") -> str:
+        qm = re.search(r'query="([^"]*)"', match.group(0))
+        return "\n\n" + image_note(qm.group(1) if qm else "") + "\n\n"
+
+    result = re.sub(r"<AsyncImage\b[^>]*/>", image_repl, result)
+
+    def chart_repl(match: "re.Match[str]") -> str:
+        tag = match.group(0)
+        raw = re.search(r"content=\{\{(.*)\}\}\s*/>$", tag, re.S)
+        data = None
+        if raw:
+            body = raw.group(1).strip()
+            for candidate in (body, "{" + body + "}"):
+                try:
+                    data = json.loads(candidate)
+                    break
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+        if not isinstance(data, dict):
+            return "\n\n_Chart (data not readable from share payload)_\n\n"
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        title = str(meta.get("title") or "Chart")
+        lines = [f"**Chart: {title}**", ""]
+        if isinstance(meta.get("description"), str) and meta["description"].strip():
+            lines += [f"_{meta['description'].strip()}_", ""]
+        rows = data.get("data") if isinstance(data.get("data"), list) else []
+        name_key = data.get("nameKey") if isinstance(data.get("nameKey"), str) else ""
+        value_key = data.get("valueKey") if isinstance(data.get("valueKey"), str) else ""
+        dict_rows = [r for r in rows if isinstance(r, dict)]
+        if dict_rows and name_key and value_key:
+            lines.append(f"| {name_key} | {value_key} |")
+            lines.append("| --- | --- |")
+            for row in dict_rows[:50]:
+                lines.append(f"| {row.get(name_key, '')} | {row.get(value_key, '')} |")
+        return "\n\n" + "\n".join(lines) + "\n\n"
+
+    result = re.sub(r"<Chart\b[^>]*?/>", chart_repl, result, flags=re.S)
+
+    def attr_repl(tag_name: str, attr: str):
+        def repl(match: "re.Match[str]") -> str:
+            am = re.search(rf'{attr}="([^"]*)"', match.group(0))
+            return am.group(1) if am else ""
+
+        return repl
+
+    result = re.sub(r"<Link\b[^>]*/>", attr_repl("Link", "title"), result)
+    result = re.sub(r"<Entity\b[^>]*/>", attr_repl("Entity", "value"), result)
+    result = re.sub(r"<Cite\b[^>]*/>", "", result)
+    result = re.sub(r"<icon\b[^>]*name=\"arrow-down\"[^>]*/>", "↓", result, flags=re.I)
+    result = re.sub(r"<icon\b[^>]*name=\"arrow-right\"[^>]*/>", "→", result, flags=re.I)
+    result = re.sub(r"<icon\b[^>]*/>", "", result, flags=re.I)
+    result = re.sub(r"<divider\b[^>]*/>", "\n\n---\n\n", result, flags=re.I)
+    # Server-templated repeats: keep the inner content once, drop the loop markers.
+    result = re.sub(r"\{#each[^}]*\}", "", result)
+    result = re.sub(r"\{/each\}", "", result)
+    for _ in range(12):
+        new = result
+        new = re.sub(r"<title[^>]*>(.*?)</title>", r"**\1**", new, flags=re.S | re.I)
+        new = re.sub(r"<badge[^>]*>(.*?)</badge>", r"`[\1]`", new, flags=re.S | re.I)
+        new = re.sub(r"<table-cell[^>]*>(.*?)</table-cell>", r"\1 | ", new, flags=re.S | re.I)
+        new = re.sub(r"<table-row[^>]*>(.*?)</table-row>", r"\n\1\n", new, flags=re.S | re.I)
+        new = re.sub(r"<list-item[^>]*>(.*?)</list-item>", r"\n- \1", new, flags=re.S | re.I)
+        new = re.sub(r"<text[^>]*>(.*?)</text>", r"\1", new, flags=re.S | re.I)
+        new = re.sub(r"<(box|row|col|stack|grid|grid-item|list|table)[^>]*>(.*?)</\1>", r"\n\n\2\n\n", new, flags=re.S | re.I)
+        if new == result:
+            break
+        result = new
+    result = re.sub(r"</?(?:" + "|".join(sorted(_VISUAL_TAGS)) + r")\b[^>]*?>", "", result, flags=re.I)
+    result = re.sub(r"[ \t]+\|[ \t]*\n", "\n", result)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result
+
+
 def _chatgpt_messages_from_linear(data: dict[str, Any]) -> list[dict[str, Any]]:
     """Visible user/final-assistant messages from a linear_conversation list.
 
@@ -758,6 +859,7 @@ def _chatgpt_messages_from_linear(data: dict[str, Any]) -> list[dict[str, Any]]:
         elif role == "assistant" and channel in {None, "final"} and content_type in {"text", "multimodal_text", "code"}:
             text, attachments = _chatgpt_parts_to_md(content.get("parts")) if content_type != "code" else (_chatgpt_content_to_text(content), [])
             text, sources = _apply_chatgpt_references(text, metadata.get("content_references"))
+            text = _chatgpt_visual_markup_to_md(text)
             text = text.strip()
             if sources:
                 text = f"{text}\n\n{_sources_markdown(sources)}" if text else _sources_markdown(sources)

@@ -782,5 +782,44 @@ class PackagingTests(unittest.TestCase):
         self.assertIn(m.__version__, buf.getvalue())
 
 
+class VisualMarkupTests(unittest.TestCase):
+    def test_box_text_badge_icon_unwrapped(self):
+        html = ('<box border radius="2xl"><title size="lg">Section A</title>'
+                '<box><text color="secondary">Hello</text><icon name="arrow-down" color="secondary"/>'
+                '<badge color="info">CPU</badge></box></box>')
+        out = m._chatgpt_visual_markup_to_md(html)
+        self.assertIn("**Section A**", out)
+        self.assertIn("Hello", out)
+        self.assertIn("↓", out)
+        self.assertIn("`[CPU]`", out)
+        self.assertNotIn("<box", out)
+
+    def test_chart_json_becomes_table(self):
+        chart = {"chartType": "pie", "meta": {"title": "Split", "description": "desc"}, "nameKey": "stage", "valueKey": "flops", "data": [{"stage": "Fwd", "flops": 2}]}
+        html = "before <Chart content={{" + json.dumps(chart) + "}}/> after"
+        out = m._chatgpt_visual_markup_to_md(html)
+        self.assertIn("**Chart: Split**", out)
+        self.assertIn("| Fwd | 2 |", out)
+        self.assertNotIn("<Chart", out)
+
+    def test_image_link_entity_cite(self):
+        html = ('<AsyncImage query="a cat diagram" width="100%"/> mid '
+                '<Link ref="t1" title="Some Source"/> <Entity value="Titans" category="x"/> <Cite refs={["a"]}/> end')
+        out = m._chatgpt_visual_markup_to_md(html)
+        self.assertIn("no public URL in share payload", out)
+        self.assertIn("a cat diagram", out)
+        self.assertIn("Some Source", out)
+        self.assertIn("Titans", out)
+        self.assertNotIn("<Cite", out)
+        self.assertNotIn("<Link", out)
+
+    def test_table_cells_rows(self):
+        html = "<table><table-row><table-cell>Token</table-cell><table-cell>1</table-cell></table-row></table>"
+        out = m._chatgpt_visual_markup_to_md(html)
+        self.assertIn("Token", out)
+        self.assertIn("|", out)
+        self.assertNotIn("<table", out)
+
+
 if __name__ == "__main__":
     unittest.main()
