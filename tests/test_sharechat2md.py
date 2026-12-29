@@ -676,5 +676,69 @@ class ExtrasATests(unittest.TestCase):
                     os.chdir(old)
 
 
+class ExtrasBTests(unittest.TestCase):
+    def test_embed_assets_data_uri(self):
+        conv = {"messages": [{"attachments": [{"kind": "image", "name": "p.png", "url": "https://img.example/p.png", "ref": ""}]}]}
+
+        class C(m.HttpClient):
+            def download_bytes(self, url, cap=32 * 1024 * 1024):
+                return b"\x89PNGDATA", None
+
+        mapping, warnings = m.prepare_assets(conv, client=C(), md_path=None, download=False, embed=True)
+        self.assertEqual(warnings, [])
+        self.assertTrue(mapping["https://img.example/p.png"].startswith("data:image/png;base64,"))
+
+    def test_redact_obj(self):
+        conv = {"messages": [{"content": "key AKIA1234567890ABCDEF and password=hunter2secret\n-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"}]}
+        n = m._redact_obj(conv)
+        self.assertGreaterEqual(n, 3)
+        text = conv["messages"][0]["content"]
+        self.assertNotIn("AKIA1234567890ABCDEF", text)
+        self.assertNotIn("hunter2secret", text)
+        self.assertNotIn("BEGIN RSA", text)
+        self.assertIn("REDACTED", text)
+
+    def test_stdin_urls(self):
+        import contextlib, io, os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            old_cwd, old_stdin = os.getcwd(), m.sys.stdin
+            os.chdir(td)
+            m.sys.stdin = io.StringIO("https://claude.ai/share/u1\n# comment\nhttps://claude.ai/share/u2\n")
+            try:
+                with patch.object(m, "extract_share", lambda url, client=None, save_raw=None: _sample_conv()):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        rc = m.main(["-"])
+            finally:
+                m.sys.stdin = old_stdin
+                os.chdir(old_cwd)
+            self.assertEqual(rc, 0)
+            self.assertEqual(sorted(p.name for p in Path(td).glob("*.md")), ["orig-title-2.md", "orig-title.md"])
+
+    def test_html_twin_missing_and_fake_pandoc(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "chat.md"
+            with patch.object(m, "extract_share", lambda url, client=None, save_raw=None: _sample_conv()):
+                with patch.object(m.shutil, "which", lambda name: None):
+                    m._write_one("https://claude.ai/share/u1", output=str(out), fmt="markdown", pretty=False, download_assets=False, client=m.HttpClient(), html_twin=True)
+            self.assertTrue(out.exists())
+            self.assertFalse(out.with_suffix(".html").exists())
+
+            def fake_run(cmd, capture_output=True, text=True, timeout=0):
+                Path(cmd[-1]).write_text("<html></html>", encoding="utf-8")
+
+                class P:
+                    returncode = 0
+                    stderr = ""
+                return P()
+
+            with patch.object(m, "extract_share", lambda url, client=None, save_raw=None: _sample_conv()):
+                with patch.object(m.shutil, "which", lambda name: "/usr/bin/pandoc"):
+                    with patch.object(m.subprocess, "run", fake_run):
+                        m._write_one("https://claude.ai/share/u1", output=str(out), fmt="markdown", pretty=False, download_assets=False, client=m.HttpClient(), html_twin=True)
+            self.assertTrue(out.with_suffix(".html").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

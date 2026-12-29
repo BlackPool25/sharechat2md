@@ -34,6 +34,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -244,6 +246,45 @@ class HttpClient:
                 break
             time.sleep(delay if attempt == 0 else max(delay, 2.0))
         return error
+
+    def download_bytes(self, url: str, cap: int = 32 * 1024 * 1024) -> tuple[bytes | None, str | None]:
+        """Fetch *url* into memory (for --embed-assets); 2 attempts on transient failures."""
+        if urllib.parse.urlparse(url).scheme not in {"http", "https"}:
+            return None, f"refusing non-http(s) download: {url}"
+        error: str | None = "download failed"
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": self.user_agent})
+                deadline = time.monotonic() + max(120.0, self.timeout * 8)
+                chunks: list[bytes] = []
+                total = 0
+                with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                    while True:
+                        if time.monotonic() > deadline:
+                            return None, "download timed out (total deadline exceeded)"
+                        chunk = response.read(1024 * 64)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > cap:
+                            return None, "download exceeds embed size limit (32 MiB)"
+                        chunks.append(chunk)
+                return b"".join(chunks), None
+            except urllib.error.HTTPError as exc:
+                error = f"HTTP {exc.code} {exc.reason}"
+                if exc.code in _RETRY_STATUSES and attempt == 0:
+                    time.sleep(_retry_delay(exc, attempt))
+                    continue
+                return None, error
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                error = f"{exc}"
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                return None, error
+            except Exception as exc:
+                return None, f"{exc}"
+        return None, error
 
     def get_json(self, url: str, *, referer: str | None = None) -> Any:
         body = self.request(url, accept="application/json,*/*", referer=referer)
@@ -1454,12 +1495,16 @@ def _safe_asset_name(index: int, name: str, fallback: str) -> str:
     return f"{prefix}{base.strip('-.') or 'file'}{suffix}"
 
 
+_MIME_BY_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".mp4": "video/mp4", ".mov": "video/quicktime", ".pdf": "application/pdf"}
+
+
 def prepare_assets(
     conversation: dict[str, Any],
     *,
     client: HttpClient,
     md_path: Path | None,
     download: bool,
+    embed: bool = False,
 ) -> tuple[dict[str, str], list[str]]:
     """Map attachment url/ref -> display target for the markdown.
 
@@ -1470,10 +1515,10 @@ def prepare_assets(
     """
     mapping: dict[str, str] = {}
     warnings: list[str] = []
-    if md_path is None:
+    if md_path is None and not embed:
         return mapping, warnings
-    asset_dir = md_path.parent / f"{md_path.stem}_assets"
-    if asset_dir.is_symlink():
+    asset_dir = md_path.parent / f"{md_path.stem}_assets" if md_path is not None else None
+    if asset_dir is not None and asset_dir.is_symlink():
         warnings.append("asset directory is a symlink; refusing to write through it (remote/data links kept)")
         return mapping, warnings
     counter = 0
@@ -1486,7 +1531,7 @@ def prepare_assets(
             if not key or key in seen:
                 continue
             seen.add(key)
-            if url.startswith("data:"):
+            if url.startswith("data:") and not embed:
                 header, sep, payload = url.partition(",")
                 if not sep or ";base64" not in header:
                     warnings.append(f"unsupported data URI (not base64), keeping inline: {att.get('name') or key[:40]}")
@@ -1506,11 +1551,12 @@ def prepare_assets(
                     mapping[key] = dest.relative_to(md_path.parent).as_posix()
                 except Exception as exc:
                     warnings.append(f"could not save data attachment {att.get('name') or key[:40]}: {exc}")
-            elif download and url.startswith(("http://", "https://")):
+            elif (download or embed) and url.startswith(("http://", "https://")):
                 counter += 1
                 name = att.get("name") or Path(urllib.parse.urlparse(url).path).name or "file"
-                jobs.append((key, url, asset_dir / _safe_asset_name(counter, name, "file")))
-    if download:
+                dest = asset_dir / _safe_asset_name(counter, name, "file") if asset_dir is not None else Path(_safe_asset_name(counter, name, "file"))
+                jobs.append((key, url, dest))
+    if download or embed:
         # Inline markdown images (e.g. Gemini lh3 generations substituted into text).
         for message in conversation.get("messages") or []:
             for alt, url in re.findall(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)", str(message.get("content") or "")):
@@ -1519,8 +1565,25 @@ def prepare_assets(
                 seen.add(url)
                 counter += 1
                 name = Path(alt).name if "." in alt else Path(urllib.parse.urlparse(url).path).name or alt or "image"
-                jobs.append((url, url, asset_dir / _safe_asset_name(counter, name, "image")))
-    if jobs:
+                dest = asset_dir / _safe_asset_name(counter, name, "image") if asset_dir is not None else Path(_safe_asset_name(counter, name, "image"))
+                jobs.append((url, url, dest))
+    if jobs and embed:
+        def _run_embed(job: tuple[str, str, Path]) -> tuple[str, str, str | None, str | None]:
+            key, job_url, dest = job
+            data, error = client.download_bytes(job_url)
+            if error is not None or data is None:
+                return key, job_url, None, error or "download failed"
+            mime = _MIME_BY_EXT.get(dest.suffix.lower(), "application/octet-stream")
+            return key, job_url, f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}", None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            embed_results = list(pool.map(_run_embed, jobs))
+        for key, job_url, data_uri, error in embed_results:
+            if error is None and data_uri is not None:
+                mapping[key] = data_uri
+            else:
+                warnings.append(f"embed download failed ({error}), keeping remote link: {job_url}")
+    elif jobs:
         def _run(job: tuple[str, str, Path]) -> tuple[str, str, Path, str | None]:
             key, job_url, dest = job
             return key, job_url, dest, client.download(job_url, dest)
@@ -1528,7 +1591,7 @@ def prepare_assets(
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(_run, jobs))  # map preserves job order for deterministic warnings/mapping
         for key, job_url, dest, error in results:
-            if error is None:
+            if error is None and md_path is not None:
                 mapping[key] = dest.relative_to(md_path.parent).as_posix()
             else:
                 warnings.append(f"download failed ({error}), keeping remote link: {job_url}")
@@ -1720,6 +1783,49 @@ def _atomic_write(path: Path, text: str, *, exclusive: bool = False) -> None:
         raise
 
 
+_REDACT_PATTERNS: list[tuple[str, str]] = [
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED:private-key]"),
+    (r"\bAKIA[0-9A-Z]{16}\b", "[REDACTED:aws-key]"),
+    (r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b", "[REDACTED:github-token]"),
+    (r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "[REDACTED:github-token]"),
+    (r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_\-]{16,}\b", "[REDACTED:api-key]"),
+    (r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", "[REDACTED:slack-token]"),
+    (r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", "[REDACTED:jwt]"),
+    (r"(?i)\b(Bearer)\s+[A-Za-z0-9._\-]{10,}", r"\1 [REDACTED:token]"),
+    (r"(?i)\b(api[_-]?key|access[_-]?token|client[_-]?secret|password|passwd|secret)\b\s*[:=]\s*['\"]?[^\s'\"]{4,}", r"\1=[REDACTED:credential]"),
+]
+
+
+def _redact_text(text: str) -> tuple[str, int]:
+    total = 0
+    for pattern, replacement in _REDACT_PATTERNS:
+        text, n = re.subn(pattern, replacement, text, flags=re.S if "PRIVATE KEY" in pattern else 0)
+        total += n
+    return text, total
+
+
+def _redact_obj(obj: Any) -> int:
+    """Redact credential patterns in every string inside *obj* (in place); return count."""
+    count = 0
+    if isinstance(obj, dict):
+        for key, value in list(obj.items()):
+            if isinstance(value, str):
+                new_value, n = _redact_text(value)
+                obj[key] = new_value
+                count += n
+            else:
+                count += _redact_obj(value)
+    elif isinstance(obj, list):
+        for i, value in enumerate(obj):
+            if isinstance(value, str):
+                new_value, n = _redact_text(value)
+                obj[i] = new_value
+                count += n
+            else:
+                count += _redact_obj(value)
+    return count
+
+
 def _write_one(
     url: str,
     *,
@@ -1737,6 +1843,10 @@ def _write_one(
     title_override: str | None = None,
     extract_code: bool = False,
     code_dir: str | None = None,
+    embed_assets: bool = False,
+    redact_secrets: bool = False,
+    html_twin: bool = False,
+    pdf_twin: bool = False,
 ) -> Path | None:
     if from_file is not None:
         conversation = extract_from_file(url, Path(from_file).expanduser())
@@ -1745,6 +1855,11 @@ def _write_one(
     if title_override:
         conversation.setdefault("metadata", {})["original_title"] = conversation.get("title")
         conversation["title"] = title_override
+    if redact_secrets:
+        redactions = _redact_obj(conversation)
+        if redactions:
+            conversation.setdefault("findings", []).append({"code": "secrets_redacted", "message": f"{redactions} credential-like string(s) redacted"})
+            print(f"warning: redacted {redactions} credential-like string(s)", file=sys.stderr)
     suffix = ".json" if fmt == "json" else ".md"
     stdout_mode = output == "-"
     exclusive = False
@@ -1759,13 +1874,18 @@ def _write_one(
         out_path = unique_path(directory, slugify(str(conversation["title"]), str(conversation["share_id"])), suffix)
         exclusive = True
 
+    if download_assets and embed_assets:
+        print("warning: --embed-assets wins over --download-assets", file=sys.stderr)
+        download_assets = False
     if download_assets and (fmt != "markdown" or out_path is None):
         print("warning: --download-assets ignored (only applies when writing a Markdown file)", file=sys.stderr)
     if extract_code and (fmt != "markdown" or out_path is None):
         print("warning: --extract-code ignored (only applies when writing a Markdown file)", file=sys.stderr)
+    if (html_twin or pdf_twin) and (fmt != "markdown" or out_path is None):
+        print("warning: --html/--pdf ignored (only applies when writing a Markdown file)", file=sys.stderr)
     asset_map: dict[str, str] = {}
-    if out_path is not None and fmt == "markdown":
-        asset_map, warnings = prepare_assets(conversation, client=client, md_path=out_path, download=download_assets)
+    if fmt == "markdown" and (out_path is not None or embed_assets):
+        asset_map, warnings = prepare_assets(conversation, client=client, md_path=out_path, download=download_assets, embed=embed_assets)
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
             conversation.setdefault("findings", []).append({"code": "asset_download_failed", "message": warning})
@@ -1788,6 +1908,25 @@ def _write_one(
         target = Path(code_dir).expanduser() if code_dir else out_path.parent / f"{out_path.stem}_code"
         written = extract_code_blocks(conversation, target)
         print(f"extracted {written} code snippet(s) to {target}", file=sys.stderr)
+    if (html_twin or pdf_twin) and fmt == "markdown":
+        pandoc = shutil.which("pandoc")
+        if not pandoc:
+            print("warning: pandoc not found; --html/--pdf skipped (install pandoc to enable twins)", file=sys.stderr)
+        else:
+            jobs = []
+            if html_twin:
+                jobs.append([pandoc, str(out_path), "-s", "--embed-resources", "-o", str(out_path.with_suffix(".html"))])
+            if pdf_twin:
+                jobs.append([pandoc, str(out_path), "-o", str(out_path.with_suffix(".pdf"))])
+            for cmd in jobs:
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                    if proc.returncode == 0:
+                        print(f"wrote {cmd[-1]}", file=sys.stderr)
+                    else:
+                        print(f"warning: {' '.join(cmd[:2])} failed ({proc.returncode}): {(proc.stderr or '').strip()[:300]}", file=sys.stderr)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    print(f"warning: twin generation failed for {cmd[-1]}: {exc}", file=sys.stderr)
     return out_path
 
 
@@ -1897,7 +2036,19 @@ def _main_urls(argv: list[str]) -> int:
     parser.add_argument("--extract-code", action="store_true", help="Write assistant code blocks to snippet files (see --code-dir)")
     parser.add_argument("--code-dir", metavar="DIR", help="Directory for --extract-code snippets (default: <output-name>_code next to the Markdown)")
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress 'wrote ...' and batch summary messages")
+    parser.add_argument("--embed-assets", action="store_true", help="Embed http(s) image/audio/file attachments as data URIs (single self-contained Markdown; wins over --download-assets)")
+    parser.add_argument("--redact-secrets", action="store_true", help="Redact credential-like strings (keys, tokens, passwords, private keys) before writing")
+    parser.add_argument("--html", action="store_true", help="Also write a standalone HTML twin via pandoc (if installed)")
+    parser.add_argument("--pdf", action="store_true", help="Also write a PDF twin via pandoc (if installed)")
     args = parser.parse_args(argv)
+    if "-" in args.urls:
+        stdin_urls = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        expanded: list[str] = []
+        for url in args.urls:
+            expanded.extend(stdin_urls if url == "-" else [url])
+        if not expanded:
+            parser.error("stdin contained no URLs")
+        args.urls = expanded
     if args.output == "":
         parser.error("-o/--output must not be empty (use -o - for stdout)")
     if args.timeout <= 0:
@@ -1916,7 +2067,7 @@ def _main_urls(argv: list[str]) -> int:
     failures = 0
     for url in args.urls:
         try:
-            written = _write_one(url, output=args.output, fmt=args.format, pretty=args.pretty, download_assets=args.download_assets, client=client, include_thinking=args.include_thinking, include_tools=args.include_tools, from_file=args.from_file, save_html=args.save_html, frontmatter=args.frontmatter, output_dir=args.output_dir, title_override=args.title, extract_code=args.extract_code or args.code_dir is not None, code_dir=args.code_dir)
+            written = _write_one(url, output=args.output, fmt=args.format, pretty=args.pretty, download_assets=args.download_assets, client=client, include_thinking=args.include_thinking, include_tools=args.include_tools, from_file=args.from_file, save_html=args.save_html, frontmatter=args.frontmatter, output_dir=args.output_dir, title_override=args.title, extract_code=args.extract_code or args.code_dir is not None, code_dir=args.code_dir, embed_assets=args.embed_assets, redact_secrets=args.redact_secrets, html_twin=args.html, pdf_twin=args.pdf)
             if written is not None and not args.quiet:
                 print(f"wrote {written}", file=sys.stderr)
         except (ShareExtractError, OSError, UnicodeError) as exc:
