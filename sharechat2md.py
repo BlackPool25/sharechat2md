@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
-"""sharechat2md — public ChatGPT / Claude / Gemini share link -> Markdown.
+"""sharechat2md — public ChatGPT / Claude / Gemini / Grok share link -> Markdown.
 
 Usage:
     sharechat2md <url> [<url> ...]            # auto-named .md file(s) in cwd
     sharechat2md <url> -o out.md              # explicit file (overwrites)
     sharechat2md <url> -o -                   # markdown to stdout
-    sharechat2md <url> --format json          # normalized JSON instead
+    sharechat2md <url> --format json          # versioned JSON archive instead
     sharechat2md <url> --download-assets      # also download http(s) attachments
+    sharechat2md inspect <url>                # counts only, writes nothing
+    sharechat2md verify <archive.json>        # validate a JSON archive
+    sharechat2md capture                      # bookmarklet capture for bot-walled links
 
-No browser, no login, no API key, stdlib only. Endpoint-first, HTML fallback:
+No browser automation, no login, no API key, stdlib only. Endpoint-first:
 - ChatGPT: GET chatgpt.com/backend-api/share/<id> (mapping tree), fallback to
   the React-Router turbo-stream payload in the share page HTML.
 - Claude:  GET claude.ai/api/chat_snapshots/<id>?rendering_mode=messages&render_all_tools=true
 - Gemini:  share page WIZ_global_data -> batchexecute RPC ujx1Bf (also resolves
   share.gemini.google/<token> and g.co/gemini/share/<id> short links).
+- Grok:    GET grok.com/rest/app-chat/share_links/<id> (keyed JSON).
 
-Visible conversation only: user + final assistant text, plus the visuals and
-files a viewer actually sees — generated/uploaded images and audio, generated
-files, and Claude artifacts/file creations rendered as fenced code.
-System/tool/reasoning traffic is skipped; unknown block types degrade to a
-placeholder note instead of crashing.
+Visible conversation by default: user + final assistant text, plus the visuals
+and files a viewer actually sees — generated/uploaded images and audio,
+generated files, citations as numbered Sources, and Claude artifacts/file
+creations rendered as fenced code. Thinking and tool calls are always preserved
+in JSON and rendered only with --include-thinking/--include-tools. Unknown
+block types degrade to a placeholder note and a finding, not a crash.
 
 Parsers adapted from hehee9/llm-shared-chat-extractor (MIT, see LICENSE).
 allow: SIZE_OK — vendored provider parsers for three brittle undocumented APIs in one stdlib file.

@@ -9,7 +9,7 @@
 <h1 align="center">sharechat2md</h1>
 
 <p align="center">
-  <strong>Public ChatGPT · Claude · Gemini share links → Markdown</strong><br>
+  <strong>Public ChatGPT · Claude · Gemini · Grok share links → Markdown</strong><br>
   User/Assistant conversation in order, including images, audio, uploaded<br>
   files and artifacts. No browser, no login, no third-party dependencies.
 </p>
@@ -18,7 +18,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="Dependencies: none (stdlib only)">
-  <img src="https://img.shields.io/badge/providers-ChatGPT%20%C2%B7%20Claude%20%C2%B7%20Gemini-orange" alt="Providers: ChatGPT, Claude, Gemini">
+  <img src="https://img.shields.io/badge/providers-ChatGPT%20%C2%B7%20Claude%20%C2%B7%20Gemini%20%C2%B7%20Grok-orange" alt="Providers: ChatGPT, Claude, Gemini, Grok">
   <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey" alt="Platform: Linux, macOS, Windows">
   <a href="https://github.com/BlackPool25/sharechat2md/actions/workflows/tests.yml"><img src="https://github.com/BlackPool25/sharechat2md/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
 </p>
@@ -50,7 +50,11 @@ sharechat2md "https://chatgpt.com/share/feacac46-4201-48c5-9fb6-e3109475c8c8"
 sharechat2md "https://claude.ai/share/5272a816-2ff1-4095-9c21-8ed0e987db2c"
 sharechat2md "https://gemini.google.com/share/36f093432fc9" --download-assets
 sharechat2md "https://share.gemini.google/yHeFsYR8YOOc" -o piano.md
+sharechat2md "https://grok.com/share/bGVnYWN5_3a0c9ebc-0b78-41d9-994b-656b234c5949"
 sharechat2md "https://chatgpt.com/share/…" --format json --pretty -o chat.json
+sharechat2md inspect "https://claude.ai/share/…"        # counts only, writes nothing
+sharechat2md verify chat.json                           # check a JSON archive
+sharechat2md capture                                    # bookmarklet fallback for bot-walled links
 ```
 
 Give it links and it writes one auto-named Markdown file per chat — title-slugged,
@@ -59,41 +63,57 @@ exact path, `-o -` for stdout.
 
 ## Features
 
-- **All three providers, link in → Markdown out** — ChatGPT, Claude, Gemini,
+- **Four providers, link in → Markdown out** — ChatGPT, Claude, Gemini, Grok,
   including every Gemini link shape (`gemini.google.com/share/…`,
   `share.gemini.google/<token>`, `g.co/gemini/share/<id>`).
-- **The full visible conversation** — User and Assistant turns in order,
-  timestamps/models where the provider exposes them, code fences and tables
-  preserved, ChatGPT citation refs resolved to real links.
+- **The visible conversation** — User and Assistant turns in order,
+  timestamps/models where exposed, code fences and tables preserved, web
+  citations as numbered `[[n]]` refs with a per-message Sources list.
 - **Visualisations & media preserved** — generated charts/images (Gemini
   placeholders are replaced with the real image URLs), user-uploaded images,
   audio (voice notes/recordings, embedded as audio attachments) and files, ChatGPT generated
-  downloads, and Claude artifacts / created files as fenced code blocks.
-- **Local asset downloads** — `--download-assets` downloads http(s) media into
-  `<chat>_assets/` and rewrites the Markdown to local paths; embedded data-URI
-  images are always saved as files when writing to disk.
+  downloads, Grok generated images, and Claude artifacts / created files as fenced code blocks.
+- **Local assets** — `--download-assets` downloads http(s) media (parallel,
+  retried) into `<chat>_assets/` and rewrites links locally; `--embed-assets`
+  inlines media as data URIs instead; embedded data-URI images are always
+  saved as files when writing to disk.
+- **Reasoning & tools on request** — thinking summaries and tool calls are
+  always preserved in JSON (`thinking`, `tools`); `--include-thinking` /
+  `--include-tools` render them in Markdown. Defaults stay readable.
+- **Offline & archived** — `--save-html` dumps the raw payload, `--from-file`
+  reparses it later with no network; JSON carries `schema_version`,
+  `retrieved_at` and structured `findings[]`, checkable with `verify`.
 - **No browser, no login, no keys** — reads the same undocumented JSON endpoints
-  the share pages use, endpoint-first with an HTML fallback for ChatGPT.
-- **Visible conversation only** — system/tool/reasoning traffic and regenerated
-  alternate branches are excluded; unknown block types degrade to a visible
-  placeholder note instead of crashing or silently vanishing.
-- **Batch & scriptable** — multiple URLs per run, Markdown or normalized JSON,
-  meaningful exit codes (0 ok, 2 on fetch/parse errors).
+  the share pages use, endpoint-first with fallbacks. When a link is
+  bot-walled, `capture` receives the conversation from your own browser
+  session via a bookmarklet (localhost listener, no automation).
+- **Visible branch only** — system traffic and regenerated alternate branches
+  are excluded; unknown block types degrade to a placeholder note and a
+  finding, instead of crashing or silently vanishing.
+- **Batch & scriptable** — multiple URLs per run (or stdin with `-`), Markdown
+  or versioned JSON, `inspect` dry-runs, `--quiet`, retries on transient
+  failures, exit 0/1, and extras: `--extract-code`, `--frontmatter`,
+  `--output-dir`/`--title`, `--redact-secrets`, HTML/PDF twins via pandoc.
 
 ## Provider support
 
-| Capability | ChatGPT | Claude | Gemini |
-|---|:---:|:---:|:---:|
-| User / Assistant text & code | ✅ | ✅ | ✅ |
-| Tables, links, citations | ✅ | ✅ | ✅ |
-| Generated images (charts, image gen) | ✅¹ | — | ✅ |
-| User-uploaded images | ✅¹ | ✅ | ✅ |
-| Audio uploads (voice) | ✅¹ | ✅ | ✅ |
-| Uploaded documents/files (incl. extracted text) | ✅¹ | ✅ | ✅ |
-| Generated files (`/mnt/data/…`, present-files) | ✅¹ | ✅¹ | — |
-| Artifacts / created files as code | — | ✅² | — |
-| Short links | — | — | ✅ |
-| Offline HTML-page fallback | ✅ | — | — |
+| Capability | ChatGPT | Claude | Gemini | Grok |
+|---|:---:|:---:|:---:|:---:|
+| User / Assistant text & code | ✅ | ✅ | ✅ | ✅ |
+| Tables, links, citations | ✅ | ✅ | ✅ | ✅ |
+| Generated images (charts, image gen) | ✅¹ | — | ✅ | ✅ |
+| User-uploaded images | ✅¹ | ✅ | ✅ | ✅¹ |
+| Audio uploads (voice) | ✅¹ | ✅ | ✅ | — |
+| Uploaded documents/files (incl. extracted text) | ✅¹ | ✅ | ✅ | ✅¹ |
+| Generated files (`/mnt/data/…`, present-files) | ✅¹ | ✅¹ | — | — |
+| Artifacts / created files as code | — | ✅² | — | — |
+| Reasoning summaries (JSON; `--include-thinking`) | ✅ | ✅ | best-effort³ | ✅ |
+| Tool calls (JSON; `--include-tools`) | ✅ | ✅ | — | ✅ |
+| Short links | — | — | ✅ | — |
+| Offline reparse (`--from-file`) | ✅ | ✅ | ✅ | ✅ |
+| Offline HTML-page fallback | ✅ | — | — | — |
+
+³ Gemini thinking traces are taken from candidate field 11 when present; shape varies by model.
 
 ¹ Listed by name/asset reference when the share payload carries no public URL
 (`file-service://`, `sandbox:/mnt/data/…`, `local:`) — see [Limitations](#limitations).
@@ -134,17 +154,40 @@ linked relatively, so the `.md` stays self-contained offline:
 ## Usage
 
 ```
-sharechat2md <url> [<url> ...] [-o PATH | -o -] [--format markdown|json] [--pretty] [--download-assets] [--timeout SECONDS]
+sharechat2md <url> [<url> ...] [-o PATH | -o -] [options]
+sharechat2md inspect <url> [<url> ...]     # counts only, writes nothing
+sharechat2md verify <archive.json> [...]   # validate JSON archives
+sharechat2md capture [options]             # bookmarklet capture (see below)
 ```
 
 | Option | Default | Description |
 |---|---|---|
-| `urls` | required | One or more public share links (see [Provider support](#provider-support)) |
+| `urls` | required | One or more public share links, or `-` to read URLs from stdin (see [Provider support](#provider-support)) |
 | `-o, --output` | auto-named file | Exact output path (overwrites); `-o -` prints to stdout. Single-URL only |
-| `--format` | `markdown` | `markdown` or normalized `json` (`service`, `title`, `messages[]` with `role/content/timestamp/model/attachments`) |
+| `--format` | `markdown` | `markdown` or versioned `json` (`schema_version`, `service`, `title`, `retrieved_at`, `messages[]` with `role/content/timestamp/model/attachments/sources/thinking/tools`, `findings[]`) |
 | `--pretty` | off | Pretty-print JSON |
 | `--download-assets` | off | Download http(s) images/audio/files to `<name>_assets/` and link locally (parallel, with retries) |
-| `--timeout` | `40` | Per-request timeout in seconds |
+| `--embed-assets` | off | Embed http(s) media as data URIs instead (single self-contained file; wins over `--download-assets`) |
+| `--include-thinking` | off | Render reasoning summaries as Thinking sections (always in JSON) |
+| `--include-tools` | off | Render tool calls/results (always in JSON) |
+| `--from-file PATH` | off | Reparse a saved payload (`--save-html` output) instead of fetching. Single URL only |
+| `--save-html PATH` | off | Also save the raw primary payload to PATH for later `--from-file`. Single URL only |
+| `--frontmatter` | off | Prepend YAML frontmatter to Markdown |
+| `--output-dir DIR` | cwd | Directory for auto-named output (not with `-o`) |
+| `--title TITLE` | conversation title | Override title/H1/filename slug. Single URL only |
+| `--extract-code [--code-dir DIR]` | off | Write assistant code blocks and code tool inputs to snippet files |
+| `--redact-secrets` | off | Redact credential-like strings before writing (heuristic; review freely) |
+| `--html` / `--pdf` | off | Also write HTML/PDF twins via pandoc if installed |
+| `--timeout SECONDS` | `40` | Per-request timeout |
+| `-q, --quiet` | off | Suppress `wrote …` and batch summary |
+
+**Subcommands:** `inspect` prints service/title/message/attachment/source/
+finding counts without writing. `verify` validates JSON archives (schema
+version, required fields, message/attachment/source shapes) and exits 1 on
+any problem. `capture` prints a bookmarklet and listens on
+`http://127.0.0.1:<port>/` for one browser-sent conversation — use it when a
+provider bot-walls direct fetches; no browser is automated, the page's own
+session fetches the JSON the share page itself loads.
 
 Exit codes: `0` success · `1` one or more URLs failed (per-URL errors on stderr; batch runs continue past failures and print an `x/y succeeded` summary). Transient HTTP failures (429/5xx, timeouts) are retried automatically.
 
@@ -161,6 +204,11 @@ the JSON its own share page loads, with fallbacks where they exist:
 | ChatGPT | `GET chatgpt.com/backend-api/share/<id>` — walks the visible `linear_conversation` (or the `current_node` mapping branch when no linear list is served) | React-Router turbo-stream payload embedded in the share-page HTML |
 | Claude | `GET claude.ai/api/chat_snapshots/<id>?rendering_mode=messages&render_all_tools=true` | — |
 | Gemini | Share-page `WIZ_global_data` keys → `batchexecute` RPC `ujx1Bf` | Short links are redirect-resolved first |
+| Grok | `GET grok.com/rest/app-chat/share_links/<id>` — keyed JSON; inline `grok:render` citations lifted to numbered refs, `steps` split into thinking/tools | `--from-file` JSON |
+
+Saved payloads (`--save-html`) reparse through the same parsers with no
+network (`--from-file`); anything a direct fetch cannot reach can alternatively
+arrive via the `capture` bookmarklet from your own browser session.
 
 Implementation notes, payload shapes, and where to extend for new providers or
 content types: [`docs/providers.md`](docs/providers.md).
@@ -170,7 +218,7 @@ content types: [`docs/providers.md`](docs/providers.md).
 - **Public links only.** Private, expired, workspace-restricted or login-walled
   shares fail with a clear error. Only export conversations you own or have
   permission to export, and check each provider's terms.
-- **Unofficial endpoints.** All three providers use undocumented internal APIs
+- **Unofficial endpoints.** All providers use undocumented internal APIs
   that can change without notice; the tool is built to fail loudly (naming the
   missing structure) rather than emit a half-empty file.
 - **Asset availability varies.** Payloads sometimes carry only provider asset
@@ -180,7 +228,18 @@ content types: [`docs/providers.md`](docs/providers.md).
 - **Audio is preserved, not transcribed.** If the provider includes transcript
   text it is kept; otherwise the audio file/link is embedded for you to transcribe.
 - **Rate limits / bot checks** may occasionally block requests (notably Claude
-  from some networks). Re-running later or from another network usually works.
+  from some networks). Re-running later or from another network usually works;
+  `capture` is the fallback when your browser session can see the chat but
+  direct fetches cannot.
+- **`capture` trust:** the listener binds `127.0.0.1` only, accepts one
+  conversation, and expects the bookmarklet printed by the tool itself. Don't
+  run other local processes against it while it waits.
+- **`--embed-assets`** inlines media as data URIs (32 MiB per-asset cap) —
+  Markdown files get large with audio/video. **`--redact-secrets`** is a
+  pattern heuristic: it can miss novel credential shapes and can redact
+  look-alike strings in code; review output before sharing either way.
+- **HTML/PDF twins** need an external `pandoc` binary; without it the flags
+  warn and skip. PDF output depends on your pandoc PDF engine.
 
 ## Development
 
@@ -206,4 +265,4 @@ test beside any parser change (see [`docs/providers.md`](docs/providers.md)).
 
 MIT — see [`LICENSE`](LICENSE). Parsers adapted from
 [hehee9/llm-shared-chat-extractor](https://github.com/hehee9/llm-shared-chat-extractor) (MIT, © gyugy).
-Not affiliated with OpenAI, Anthropic, or Google.
+Not affiliated with OpenAI, Anthropic, Google, or xAI.

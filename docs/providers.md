@@ -123,6 +123,49 @@ provider asset id/path otherwise.
 - Parsers must tolerate `None`/missing keys everywhere — provider payloads are
   trusted for shape only after the checks noted above.
 
+## Grok
+
+**Primary:** `GET https://grok.com/rest/app-chat/share_links/{id}` (id is an
+opaque percent-encoded segment; decode once, re-quote for the path) → keyed
+JSON `{conversation: {conversationId, title, createTime, ...}, responses: [...]}`.
+No cookie needed. 400/404 (or a 200 with empty `responses`) means no such
+share. The share page itself is only an app shell.
+
+Per response (`_grok_from_payload`): `sender` (`human`/`assistant`, any casing),
+`message` text, `createTime`, `responseId`, `model?`.
+
+- Citations: `message` carries `<grok:render card_id="..." type="render_inline_citation">…</grok:render>`
+  markup. `cardAttachmentsJson` holds JSON strings keyed by `id` (`{id, url, ...}`);
+  resolved citations become `[[n]](url)` with titles from `webSearchResults`
+  (`{url, title}`), deduped by URL like other providers. Unresolvable markup is
+  left in place and recorded as an `unmodelled_content_type` finding.
+- Steps: `steps[].text` strings are the UI thinking trace. `<xai:tool_usage_card>`
+  strings become `tools[]` entries (`xai:tool_name` + CDATA args); other step
+  texts join into `thinking`. `toolUsageResults` (when present) fills the last
+  tool's result.
+- Media/files: `generatedImageUrls`, `imageAttachments`, `imageEditUris` (images)
+  and `fileAttachments` (files) attach by URL when carried, else by ref; a
+  non-empty declared list that yields no attachment is an `attachment_withheld`
+  finding. `partial: true` / `streamErrors` become `message_content_withheld` findings.
+
+## Offline files and browser capture
+
+`--save-html PATH` dumps the primary raw payload per provider (ChatGPT backend
+JSON — or the fallback HTML —, Claude snapshot JSON, Gemini batchexecute
+response body, Grok share_links JSON). `--from-file PATH` reparses such a file
+with no network (`extract_from_file` → `_extract_from_text`); the URL argument
+still sets provider/provenance, `retrieved_at` is `null`, and findings start
+with `offline_reparse`. A saved Claude page shell or a bare Gemini share page
+HTML is **not** sufficient input (no conversation/RPC payload inside) and fails
+with guidance saying what to save instead.
+
+`capture` is the same path with the transport replaced: a stdlib HTTP server on
+`127.0.0.1` prints a bookmarklet; clicked on a share page, it fetches the same
+JSON endpoints above with the browser's own session cookies (Gemini: replays
+the `ujx1Bf` RPC from the page's WIZ tokens) and POSTs `{url, kind, text}` to
+the listener. One capture, 32 MiB cap, then the server exits. Nothing is
+automated in the browser; the user clicks the bookmarklet themselves.
+
 ## Extending
 
 - **New provider:** add a `ServiceName` literal, a `detect_share_url` branch,
