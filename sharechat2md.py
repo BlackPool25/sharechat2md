@@ -748,18 +748,59 @@ def _chatgpt_linear_from_mapping(data: dict[str, Any]) -> list[dict[str, Any]]:
     return chain
 
 
-def _extract_chatgpt(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any]:
+MAX_FILE_BYTES = 128 * 1024 * 1024
+
+
+def _save_raw(path: Path | None, data: bytes) -> None:
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    except OSError as exc:
+        print(f"warning: could not save raw payload to {path}: {exc}", file=sys.stderr)
+
+
+def _decode_saved_text(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+def _read_saved_file(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ShareExtractError(f"could not read saved file {path}: {exc}") from exc
+    if len(raw) > MAX_FILE_BYTES:
+        raise ShareExtractError(f"saved file {path} exceeds size limit (128 MiB)")
+    return _decode_saved_text(raw)
+
+
+def _chatgpt_from_data(data: Any, parsed: ParsedShareUrl, via: str, title_fallback: str | None = None) -> dict[str, Any]:
+    if not isinstance(data, dict) or not (data.get("linear_conversation") or data.get("mapping")):
+        raise ShareExtractError("ChatGPT response had no conversation mapping")
+    if not data.get("linear_conversation"):
+        data = {**data, "linear_conversation": _chatgpt_linear_from_mapping(data)}
+    title = str(data.get("title") or title_fallback or parsed.share_id)
+    messages = _chatgpt_messages_from_linear(data)
+    return _conversation("chatgpt", parsed, title, messages, {"default_model_slug": data.get("default_model_slug"), "via": via})
+
+
+def _extract_chatgpt(parsed: ParsedShareUrl, client: HttpClient, save_raw: Path | None = None) -> dict[str, Any]:
     # Primary: clean JSON endpoint. Fallback: turbo-stream payload in the HTML page.
     backend_error: ShareExtractError | None = None
     try:
-        data = client.get_json(f"https://chatgpt.com/backend-api/share/{urllib.parse.quote(parsed.share_id)}")
-        if isinstance(data, dict) and (data.get("linear_conversation") or data.get("mapping")):
-            if not data.get("linear_conversation"):
-                data = {**data, "linear_conversation": _chatgpt_linear_from_mapping(data)}
-            title = str(data.get("title") or parsed.share_id)
-            messages = _chatgpt_messages_from_linear(data)
-            return _conversation("chatgpt", parsed, title, messages, {"default_model_slug": data.get("default_model_slug"), "via": "backend-api"})
-        backend_error = ShareExtractError("ChatGPT backend-api response had no conversation mapping")
+        backend_url = f"https://chatgpt.com/backend-api/share/{urllib.parse.quote(parsed.share_id)}"
+        body = client.request(backend_url, accept="application/json,*/*")
+        _save_raw(save_raw, body)
+        try:
+            data = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ShareExtractError(f"invalid JSON from ChatGPT backend-api: {exc}") from exc
+        return _chatgpt_from_data(data, parsed, "backend-api")
     except (ShareExtractError, AttributeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         backend_error = exc if isinstance(exc, ShareExtractError) else ShareExtractError(f"ChatGPT backend-api parse failed: {exc}")
     if isinstance(backend_error, ShareExtractError) and backend_error.status in {401, 403, 429, 500, 502, 503, 504}:
@@ -768,15 +809,14 @@ def _extract_chatgpt(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, An
         raw_html = client.get_text(parsed.url)
     except ShareExtractError as exc:
         raise ShareExtractError(f"{backend_error}; HTML fallback fetch also failed: {exc}") from exc
+    _save_raw(save_raw, raw_html.encode("utf-8", errors="replace"))
     html_title = _title_from_html(raw_html)
     try:
         data = _get_chatgpt_share_data(_decode_react_router_table(_extract_chatgpt_stream_table(raw_html)))
     except (ShareExtractError, AttributeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise ShareExtractError(f"{backend_error}; HTML fallback also failed: {exc}") from exc
     del raw_html
-    messages = _chatgpt_messages_from_linear(data)
-    title = data.get("title") or html_title or parsed.share_id
-    return _conversation("chatgpt", parsed, str(title), messages, {"default_model_slug": data.get("default_model_slug"), "via": "html"})
+    return _chatgpt_from_data(data, parsed, "html", title_fallback=html_title)
 
 
 def _strip_think_blocks(text: str) -> str:
@@ -816,9 +856,19 @@ def _claude_media_attachment(part: dict[str, Any]) -> dict[str, str] | None:
     return _attachment(_kind_for(name, hint), name or ref, url=url, ref="" if url else ref)
 
 
-def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any]:
+def _extract_claude(parsed: ParsedShareUrl, client: HttpClient, save_raw: Path | None = None) -> dict[str, Any]:
     api_url = f"https://claude.ai/api/chat_snapshots/{urllib.parse.quote(parsed.share_id)}?rendering_mode=messages&render_all_tools=true"
-    data = client.get_json(api_url, referer=parsed.url)
+    body = client.request(api_url, accept="application/json,*/*", referer=parsed.url)
+    _save_raw(save_raw, body)
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ShareExtractError(f"invalid JSON from Claude snapshot API: {exc}") from exc
+    return _claude_from_snapshot(data, parsed)
+
+
+def _claude_from_snapshot(data: Any, parsed: ParsedShareUrl) -> dict[str, Any]:
+    api_url = f"https://claude.ai/api/chat_snapshots/{urllib.parse.quote(parsed.share_id)}?rendering_mode=messages&render_all_tools=true"
     raw_messages = data.get("chat_messages") if isinstance(data, dict) else None
     if not isinstance(raw_messages, list):
         raise ShareExtractError("Claude snapshot messages were not found")
@@ -1063,7 +1113,7 @@ def _gemini_sources_from_answer(answer_block: Any) -> list[dict[str, Any]]:
     return _number_sources(raw)
 
 
-def _extract_gemini(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any]:
+def _extract_gemini(parsed: ParsedShareUrl, client: HttpClient, save_raw: Path | None = None) -> dict[str, Any]:
     source_url = parsed.url
     if parsed.needs_resolve:
         final_url, raw_html = client.get_text_final_url(parsed.url)
@@ -1082,7 +1132,14 @@ def _extract_gemini(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
     query = urllib.parse.urlencode({"rpcids": rpcid, "source-path": f"/share/{parsed.share_id}", "bl": bl, "f.sid": fsid, "hl": "en-US", "_reqid": "325091", "rt": "c"})
     endpoint = f"https://gemini.google.com/_/BardChatUi/data/batchexecute?{query}"
     f_req = json.dumps([[[rpcid, json.dumps([None, parsed.share_id, [4]], separators=(",", ":")), None, "generic"]]], separators=(",", ":"))
-    payload = _parse_batchexecute_response(client.post_form(endpoint, {"f.req": f_req}, referer=parsed.url), rpcid)
+    raw_response = client.post_form(endpoint, {"f.req": f_req}, referer=parsed.url)
+    _save_raw(save_raw, raw_response.encode("utf-8", errors="replace"))
+    payload = _parse_batchexecute_response(raw_response, rpcid)
+    return _gemini_from_payload(payload, parsed, source_url, html_title)
+
+
+def _gemini_from_payload(payload: Any, parsed: ParsedShareUrl, source_url: str, html_title: str | None) -> dict[str, Any]:
+    rpcid = "ujx1Bf"
     root = payload[0] if isinstance(payload, list) and payload else None
     if not isinstance(root, list) or not isinstance(root[1] if len(root) > 1 else None, list):
         raise ShareExtractError("Gemini conversation turns were not found")
@@ -1145,18 +1202,66 @@ def _extract_gemini(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
     return conversation
 
 
-def extract_share(url: str, *, client: HttpClient | None = None) -> dict[str, Any]:
+def extract_share(url: str, *, client: HttpClient | None = None, save_raw: Path | None = None) -> dict[str, Any]:
     parsed = _require_supported(url)
     client = client or HttpClient()
     match parsed.service:
         case "chatgpt":
-            return _extract_chatgpt(parsed, client)
+            return _extract_chatgpt(parsed, client, save_raw)
         case "claude":
-            return _extract_claude(parsed, client)
+            return _extract_claude(parsed, client, save_raw)
         case "gemini":
-            return _extract_gemini(parsed, client)
+            return _extract_gemini(parsed, client, save_raw)
         case unreachable:
             raise AssertionError(unreachable)  # ServiceName is a closed Literal
+
+
+def extract_from_file(url: str, path: Path) -> dict[str, Any]:
+    """Reparse a saved payload (see --save-html) without any network access.
+
+    *url* still determines provider/provenance. ChatGPT accepts backend JSON or
+    a saved share-page HTML; Claude accepts chat_snapshots JSON (a saved page
+    shell contains no conversation); Gemini accepts a saved batchexecute
+    response body.
+    """
+    parsed = _require_supported(url)
+    text = _read_saved_file(path)
+    conv: dict[str, Any]
+    match parsed.service:
+        case "chatgpt":
+            if text.lstrip().startswith("{"):
+                try:
+                    data = json.loads(text)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    raise ShareExtractError(f"saved ChatGPT JSON is invalid: {exc}") from exc
+                conv = _chatgpt_from_data(data, parsed, "file")
+            else:
+                data = _get_chatgpt_share_data(_decode_react_router_table(_extract_chatgpt_stream_table(text)))
+                conv = _chatgpt_from_data(data, parsed, "file", title_fallback=_title_from_html(text))
+        case "claude":
+            try:
+                data = json.loads(text)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ShareExtractError(
+                    "saved Claude file is not chat_snapshots JSON (a saved share page contains no conversation); "
+                    f"save the /api/chat_snapshots/ response JSON instead: {exc}"
+                ) from exc
+            conv = _claude_from_snapshot(data, parsed)
+        case "gemini":
+            try:
+                payload = _parse_batchexecute_response(text, "ujx1Bf")
+            except ShareExtractError as exc:
+                raise ShareExtractError(
+                    f"saved Gemini file has no batchexecute ujx1Bf payload ({exc}); "
+                    "reparse needs the saved batchexecute response body (see --save-html), not just the share page HTML"
+                ) from exc
+            conv = _gemini_from_payload(payload, parsed, parsed.url, _title_from_html(text))
+        case unreachable:
+            raise AssertionError(unreachable)  # ServiceName is a closed Literal
+    conv["retrieved_at"] = None
+    conv.setdefault("metadata", {})["via"] = "file"
+    conv["findings"] = [{"code": "offline_reparse", "message": f"parsed from saved file {path}"}] + list(conv.get("findings") or [])
+    return conv
 
 
 _SERVICE_LABEL = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini"}
@@ -1400,8 +1505,13 @@ def _write_one(
     client: HttpClient,
     include_thinking: bool = False,
     include_tools: bool = False,
+    from_file: str | None = None,
+    save_html: str | None = None,
 ) -> Path | None:
-    conversation = extract_share(url, client=client)
+    if from_file is not None:
+        conversation = extract_from_file(url, Path(from_file).expanduser())
+    else:
+        conversation = extract_share(url, client=client, save_raw=Path(save_html).expanduser() if save_html else None)
     suffix = ".json" if fmt == "json" else ".md"
     stdout_mode = output == "-"
     exclusive = False
@@ -1518,6 +1628,8 @@ def _main_urls(argv: list[str]) -> int:
     parser.add_argument("--timeout", type=float, default=40.0, help="Per-request timeout in seconds (default: 40)")
     parser.add_argument("--include-thinking", action="store_true", help="Render provider reasoning summaries in Markdown 'Thinking' sections (always preserved in JSON)")
     parser.add_argument("--include-tools", action="store_true", help="Render non-artifact tool calls/results in Markdown (always preserved in JSON)")
+    parser.add_argument("--from-file", metavar="PATH", help="Reparse a saved payload file (see --save-html) instead of fetching; the URL still sets provider/provenance. Single URL only")
+    parser.add_argument("--save-html", metavar="PATH", help="Also save the raw primary payload (ChatGPT backend JSON/HTML, Claude snapshot JSON, Gemini batchexecute response) to PATH for --from-file. Single URL only")
     args = parser.parse_args(argv)
     if args.output == "":
         parser.error("-o/--output must not be empty (use -o - for stdout)")
@@ -1525,11 +1637,15 @@ def _main_urls(argv: list[str]) -> int:
         parser.error("--timeout must be positive")
     if len(args.urls) > 1 and args.output is not None:
         parser.error("-o/--output can only be used with a single URL")
+    if len(args.urls) > 1 and (args.from_file is not None or args.save_html is not None):
+        parser.error("--from-file/--save-html can only be used with a single URL")
+    if args.from_file is not None and args.save_html is not None:
+        parser.error("--from-file and --save-html cannot be used together")
     client = HttpClient(timeout=args.timeout)
     failures = 0
     for url in args.urls:
         try:
-            written = _write_one(url, output=args.output, fmt=args.format, pretty=args.pretty, download_assets=args.download_assets, client=client, include_thinking=args.include_thinking, include_tools=args.include_tools)
+            written = _write_one(url, output=args.output, fmt=args.format, pretty=args.pretty, download_assets=args.download_assets, client=client, include_thinking=args.include_thinking, include_tools=args.include_tools, from_file=args.from_file, save_html=args.save_html)
             if written is not None:
                 print(f"wrote {written}", file=sys.stderr)
         except (ShareExtractError, OSError, UnicodeError) as exc:

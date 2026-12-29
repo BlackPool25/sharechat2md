@@ -113,6 +113,9 @@ class _FakeClaudeClient(m.HttpClient):
         self._payload = payload
         super().__init__()
 
+    def request(self, url, *, method="GET", data=None, headers=None, accept="*/*", referer=None):
+        return json.dumps(self._payload).encode()
+
     def get_json(self, url, *, referer=None):
         return self._payload
 
@@ -330,7 +333,7 @@ class EfficiencyTests(unittest.TestCase):
                 super().__init__()
                 self.html_calls = 0
 
-            def get_json(self, url, *, referer=None):
+            def request(self, url, *, method="GET", data=None, headers=None, accept="*/*", referer=None):
                 raise m.ShareExtractError("HTTP 403", status=403)
 
             def get_text(self, url, *, referer=None):
@@ -490,6 +493,71 @@ class ThinkingToolsTests(unittest.TestCase):
         self.assertEqual(asst["thinking"], "secret reasoning")
         self.assertEqual(asst["tools"], [{"name": "bash_tool", "input": '{"command": "ls"}', "result": "file.txt"}])
         self.assertNotIn("secret reasoning", asst["content"])
+
+
+class OfflineFileTests(unittest.TestCase):
+    def test_chatgpt_backend_json_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "saved.json"
+            p.write_text(json.dumps(chatgpt_backend_fixture()), encoding="utf-8")
+            conv = m.extract_from_file("https://chatgpt.com/share/feacac46-4201-48c5-9fb6-e3109475c8c8", p)
+        self.assertEqual(conv["title"], "Chart Q")
+        self.assertIsNone(conv["retrieved_at"])
+        self.assertEqual(conv["findings"][0]["code"], "offline_reparse")
+        self.assertEqual(conv["metadata"]["via"], "file")
+
+    def test_chatgpt_turbo_html_file(self):
+        entries = [
+            {"message": {"author": {"role": "user"}, "channel": None, "create_time": 1.0, "metadata": {}, "content": {"content_type": "text", "parts": ["hello from html"]}}},
+            {"message": {"author": {"role": "assistant"}, "channel": "final", "create_time": 2.0, "metadata": {}, "content": {"content_type": "text", "parts": ["hi there"]}}},
+        ]
+        table = [{"loaderData": 1}, {"routes/share.x": 2}, {"serverResponse": 3}, {"data": 4}, {"title": 5, "linear_conversation": entries}, "HTML Title"]
+        chunk = json.dumps(table)
+        html = f"<html><head><title>ignored</title></head><body><script>self.__data=streamController.enqueue({json.dumps(chunk)})</script></body></html>"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "page.html"
+            p.write_text(html, encoding="utf-8")
+            conv = m.extract_from_file("https://chatgpt.com/share/abc", p)
+        self.assertEqual(conv["title"], "HTML Title")
+        self.assertEqual(conv["messages"][0]["content"], "hello from html")
+
+    def test_claude_snapshot_json_file_and_html_rejected(self):
+        snap = {"snapshot_name": "S", "chat_messages": [
+            {"sender": "human", "uuid": "h", "content": [{"type": "text", "text": "q"}], "attachments": [], "files": []}]}
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "snap.json"
+            p.write_text(json.dumps(snap), encoding="utf-8")
+            conv = m.extract_from_file("https://claude.ai/share/u1", p)
+            self.assertEqual(conv["messages"][0]["content"], "q")
+            bad = Path(td) / "page.html"
+            bad.write_text("<html>app shell</html>", encoding="utf-8")
+            with self.assertRaises(m.ShareExtractError):
+                m.extract_from_file("https://claude.ai/share/u1", bad)
+
+    def test_gemini_batchexecute_file(self):
+        inner = [[None, [[["c1", "r1"], None, [["user q"]], [[["rc1", ["answer text"]]]], [1700000000, 0]]], [None, "Gem Title"]]]
+        row = ["wrb.fr", "ujx1Bf", json.dumps(inner), None]
+        raw = ")]}'\n" + json.dumps([row])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "resp.txt"
+            p.write_text(raw, encoding="utf-8")
+            conv = m.extract_from_file("https://gemini.google.com/share/36f093432fc9", p)
+        self.assertEqual(conv["title"], "Gem Title")
+        self.assertEqual([x["content"] for x in conv["messages"]], ["user q", "answer text"])
+
+    def test_save_raw_writes_claude_snapshot(self):
+        snap = {"snapshot_name": "S", "chat_messages": [
+            {"sender": "human", "uuid": "h", "content": [{"type": "text", "text": "q"}], "attachments": [], "files": []}]}
+
+        class C(m.HttpClient):
+            def request(self, url, *, method="GET", data=None, headers=None, accept="*/*", referer=None):
+                return json.dumps(snap).encode()
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_path = Path(td) / "raw.json"
+            conv = m.extract_share("https://claude.ai/share/u1", client=C(), save_raw=raw_path)
+            self.assertEqual(json.loads(raw_path.read_text(encoding="utf-8"))["snapshot_name"], "S")
+            self.assertEqual(conv["messages"][0]["content"], "q")
 
 
 if __name__ == "__main__":
