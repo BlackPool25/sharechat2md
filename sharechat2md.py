@@ -1,0 +1,982 @@
+#!/usr/bin/env python3
+"""sharechat2md — public ChatGPT / Claude / Gemini share link -> Markdown.
+
+Usage:
+    sharechat2md <url> [<url> ...]            # auto-named .md file(s) in cwd
+    sharechat2md <url> -o out.md              # explicit file (overwrites)
+    sharechat2md <url> -o -                   # markdown to stdout
+    sharechat2md <url> --format json          # normalized JSON instead
+    sharechat2md <url> --download-assets      # also download http(s) attachments
+
+No browser, no login, no API key, stdlib only. Endpoint-first, HTML fallback:
+- ChatGPT: GET chatgpt.com/backend-api/share/<id> (mapping tree), fallback to
+  the React-Router turbo-stream payload in the share page HTML.
+- Claude:  GET claude.ai/api/chat_snapshots/<id>?rendering_mode=messages&render_all_tools=true
+- Gemini:  share page WIZ_global_data -> batchexecute RPC ujx1Bf (also resolves
+  share.gemini.google/<token> and g.co/gemini/share/<id> short links).
+
+Visible conversation only: user + final assistant text, plus the visuals and
+files a viewer actually sees — generated/uploaded images and audio, generated
+files, and Claude artifacts/file creations rendered as fenced code.
+System/tool/reasoning traffic is skipped; unknown block types degrade to a
+placeholder note instead of crashing.
+
+Parsers adapted from hehee9/llm-shared-chat-extractor (MIT, see LICENSE).
+allow: SIZE_OK — vendored provider parsers for three brittle undocumented APIs in one stdlib file.
+shortcut: audio is preserved/linked, not transcribed; run --download-assets for offline copies, upgrade with an ASR pass if transcripts are needed.
+"""
+
+from __future__ import annotations
+
+import base64
+import html
+import json
+import re
+import shutil
+import sys
+import unicodedata
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from http.cookiejar import CookieJar
+from pathlib import Path
+from typing import Any, Literal
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
+)
+
+
+class ShareExtractError(RuntimeError):
+    """Raised when a shared conversation cannot be fetched or parsed."""
+
+
+ServiceName = Literal["chatgpt", "claude", "gemini"]
+
+
+@dataclass(frozen=True)
+class ParsedShareUrl:
+    service: ServiceName
+    share_id: str
+    url: str
+    needs_resolve: bool = False  # short link whose token is not the share id
+
+
+class HttpClient:
+    def __init__(self, timeout: float = 40.0, user_agent: str = DEFAULT_USER_AGENT) -> None:
+        self.timeout = timeout
+        self.user_agent = user_agent
+        self.cookies = CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookies))
+
+    def request(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        accept: str = "*/*",
+        referer: str | None = None,
+    ) -> bytes:
+        req_headers = {
+            "User-Agent": self.user_agent,
+            "Accept": accept,
+            "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+        if referer:
+            req_headers["Referer"] = referer
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        try:
+            with self.opener.open(req, timeout=self.timeout) as response:
+                return response.read()
+        except Exception as exc:  # urllib wraps useful network details in several exception types.
+            raise ShareExtractError(f"request failed for {url}: {exc}") from exc
+
+    def get_text(self, url: str, *, referer: str | None = None) -> str:
+        body = self.request(url, accept="text/html,application/xhtml+xml,*/*", referer=referer)
+        return body.decode("utf-8", errors="replace")
+
+    def get_text_final_url(self, url: str) -> tuple[str, str]:
+        """GET *url* following redirects; return (final_url, decoded_body)."""
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": self.user_agent,
+                "Accept": "text/html,application/xhtml+xml,*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        try:
+            with self.opener.open(req, timeout=self.timeout) as response:
+                return response.geturl(), response.read().decode("utf-8", errors="replace")
+        except Exception as exc:
+            raise ShareExtractError(f"request failed for {url}: {exc}") from exc
+
+    def download(self, url: str, dest: Path) -> bool:
+        """Stream *url* to *dest*; return False (and clean up) on any failure."""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        req = urllib.request.Request(url, headers={"User-Agent": self.user_agent})
+        try:
+            with self.opener.open(req, timeout=self.timeout) as response, dest.open("wb") as out:
+                shutil.copyfileobj(response, out, length=1024 * 64)
+            return True
+        except Exception:
+            dest.unlink(missing_ok=True)
+            return False
+
+    def get_json(self, url: str, *, referer: str | None = None) -> Any:
+        body = self.request(url, accept="application/json,*/*", referer=referer)
+        try:
+            return json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ShareExtractError(f"invalid JSON from {url}: {body[:200]!r}") from exc
+
+    def post_form(self, url: str, data: dict[str, str], *, referer: str | None = None) -> str:
+        encoded = urllib.parse.urlencode(data).encode("utf-8") + b"&"
+        origin = urllib.parse.urlunparse(urllib.parse.urlparse(url)._replace(path="", params="", query="", fragment=""))
+        body = self.request(
+            url,
+            method="POST",
+            data=encoded,
+            accept="*/*",
+            referer=referer,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Origin": origin,
+                "X-Same-Domain": "1",
+            },
+        )
+        return body.decode("utf-8", errors="replace")
+
+
+def detect_share_url(value: str) -> ParsedShareUrl | None:
+    parsed = urllib.parse.urlparse(value.strip())
+    host = parsed.netloc.lower()
+    parts = [part for part in parsed.path.split("/") if part]
+    clean_url = urllib.parse.urlunparse(parsed._replace(fragment=""))
+    if host in {"chatgpt.com", "www.chatgpt.com"} and len(parts) >= 2 and parts[0] == "share":
+        return ParsedShareUrl("chatgpt", parts[1], clean_url)
+    if host in {"claude.ai", "www.claude.ai"} and len(parts) >= 2 and parts[0] == "share":
+        return ParsedShareUrl("claude", parts[1], clean_url)
+    if host in {"gemini.google.com", "www.gemini.google.com"} and len(parts) >= 2 and parts[0] == "share":
+        return ParsedShareUrl("gemini", parts[1], urllib.parse.urlunparse(parsed._replace(query="", fragment="")))
+    if host in {"g.co", "www.g.co"} and len(parts) >= 3 and parts[0] == "gemini" and parts[1] == "share":
+        return ParsedShareUrl("gemini", parts[2], f"https://gemini.google.com/share/{parts[2]}")
+    if host in {"share.gemini.google", "www.share.gemini.google"} and len(parts) >= 1:
+        return ParsedShareUrl("gemini", parts[0], clean_url, needs_resolve=True)
+    return None
+
+
+def _require_supported(url: str) -> ParsedShareUrl:
+    parsed = detect_share_url(url)
+    if not parsed:
+        raise ShareExtractError(
+            "supported URLs: chatgpt.com/share/<id>, claude.ai/share/<id>, gemini.google.com/share/<id>, "
+            "share.gemini.google/<token>, g.co/gemini/share/<id>"
+        )
+    return parsed
+
+
+def _title_from_html(raw_html: str) -> str | None:
+    match = re.search(r"<title>(.*?)</title>", raw_html, re.I | re.S)
+    if not match:
+        return None
+    title = html.unescape(re.sub(r"\s+", " ", match.group(1)).strip())
+    if title.startswith("ChatGPT - "):
+        title = title[len("ChatGPT - ") :]
+    return title or None
+
+
+def _iso_time(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, list) and value:
+            seconds = float(value[0]) + (float(value[1]) / 1_000_000_000 if len(value) > 1 and value[1] else 0)
+        elif isinstance(value, str) and re.match(r"^\d{4}-\d\d-\d\dT", value):
+            return value
+        else:
+            seconds = float(value)
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _message(
+    role: str,
+    content: str,
+    *,
+    timestamp: str | None = None,
+    msg_id: Any = None,
+    model: Any = None,
+    attachments: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "role": role,
+        "content": content,
+        "timestamp": timestamp,
+        "id": None if msg_id is None else str(msg_id),
+        "model": None if model is None else str(model),
+        # Each: {"kind": image|audio|video|file, "name": str, "url": str, "ref": str}
+        # url = http(s)/data: link when the payload has one; ref = provider asset id/path otherwise.
+        "attachments": attachments or [],
+    }
+
+
+def _conversation(service: str, parsed: ParsedShareUrl, title: str, messages: list[dict[str, Any]], metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not messages:
+        raise ShareExtractError("no visible user/final assistant messages found")
+    return {
+        "service": service,
+        "share_id": parsed.share_id,
+        "source_url": parsed.url,
+        "title": title or parsed.share_id,
+        "messages": messages,
+        "metadata": metadata or {},
+    }
+
+
+def _extract_chatgpt_stream_table(raw_html: str) -> list[Any]:
+    for encoded_arg in re.findall(r'streamController\.enqueue\(("(?:\\.|[^"\\])*")\)', raw_html):
+        try:
+            chunk = json.loads(encoded_arg)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, str) or not chunk.lstrip().startswith("["):
+            continue
+        try:
+            table = json.loads(chunk)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(table, list) and table:
+            return table
+    raise ShareExtractError("ChatGPT streamController data was not found")
+
+
+def _decode_react_router_table(table: list[Any]) -> Any:
+    memo: dict[int, Any] = {}
+    resolving: set[int] = set()
+
+    def decode_value(value: Any) -> Any:
+        if isinstance(value, int):
+            return decode_ref(value)
+        if isinstance(value, list):
+            return [decode_value(item) for item in value]
+        if isinstance(value, dict):
+            out: dict[str, Any] = {}
+            for key, child in value.items():
+                decoded_key = decode_ref(int(key[1:])) if isinstance(key, str) and re.fullmatch(r"_\d+", key) else key
+                out[str(decoded_key)] = decode_value(child)
+            return out
+        return value
+
+    def decode_ref(index: int) -> Any:
+        if index == -5:
+            return None
+        if index < 0 or index >= len(table):
+            return None
+        if index in memo:
+            return memo[index]
+        if index in resolving:
+            return {"$ref": index}
+        resolving.add(index)
+        raw = table[index]
+        if isinstance(raw, list):
+            out: list[Any] = []
+            memo[index] = out
+            out.extend(decode_value(item) for item in raw)
+        elif isinstance(raw, dict):
+            out = {}
+            memo[index] = out
+            for key, child in raw.items():
+                decoded_key = decode_ref(int(key[1:])) if isinstance(key, str) and re.fullmatch(r"_\d+", key) else key
+                out[str(decoded_key)] = decode_value(child)
+        else:
+            out = raw
+            memo[index] = out
+        resolving.remove(index)
+        return out
+
+    return decode_ref(0)
+
+
+def _get_chatgpt_share_data(decoded_root: dict[str, Any]) -> dict[str, Any]:
+    loader = decoded_root.get("loaderData") or {}
+    for key, value in loader.items():
+        if key.startswith("routes/share.") and isinstance(value, dict):
+            data = (value.get("serverResponse") or {}).get("data")
+            if isinstance(data, dict):
+                return data
+    raise ShareExtractError("ChatGPT share data was not found in loaderData")
+
+
+_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".opus", ".flac", ".aac", ".webm"}
+_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".avif"}
+
+
+def _kind_for(name: str, hint: str = "") -> str:
+    """Classify an attachment as image/audio/video/file from name or provider hint."""
+    ext = Path(name.lower()).suffix
+    if hint == "image" or ext in _IMAGE_EXTS:
+        return "image"
+    if hint == "audio" or ext in _AUDIO_EXTS:
+        return "audio"
+    if hint == "video" or ext in _VIDEO_EXTS:
+        return "video"
+    return "file"
+
+
+def _attachment(kind: str, name: str, url: str = "", ref: str = "") -> dict[str, str]:
+    return {"kind": kind, "name": name, "url": url, "ref": ref}
+
+
+def _chatgpt_parts_to_md(parts: Any) -> tuple[str, list[dict[str, str]]]:
+    """ChatGPT text/multimodal parts -> (inline markdown text, attachments).
+
+    String parts are body text (may contain image refs the viewer sees inline);
+    dict parts carry asset_pointers for uploads/generated images/audio/files.
+    """
+    chunks: list[str] = []
+    attachments: list[dict[str, str]] = []
+    if not isinstance(parts, list):
+        return "", attachments
+    for part in parts:
+        if isinstance(part, str):
+            if part:
+                chunks.append(part)
+        elif isinstance(part, dict):
+            if isinstance(part.get("text"), str) and part["text"]:
+                chunks.append(part["text"])
+                continue
+            pointer = str(part.get("asset_pointer") or part.get("image_asset_pointer") or "")
+            ctype = str(part.get("content_type") or "")
+            name = str(part.get("name") or part.get("file_name") or "")
+            if pointer.startswith(("http://", "https://")):
+                kind = _kind_for(name or pointer, ctype)
+                attachments.append(_attachment(kind, name or Path(urllib.parse.urlparse(pointer).path).name, url=pointer))
+            elif pointer:
+                kind = _kind_for(name or pointer, ctype)
+                attachments.append(_attachment(kind, name or pointer.rsplit("/", 1)[-1], ref=pointer))
+            else:
+                chunks.append(f"_[{ctype or 'content'} part]")
+    return "\n".join(chunks), attachments
+
+
+def _chatgpt_content_to_text(content: dict[str, Any]) -> str:
+    content_type = content.get("content_type")
+    if content_type in {"text", "multimodal_text"}:
+        text, _ = _chatgpt_parts_to_md(content.get("parts"))
+        return text
+    if content_type == "code":
+        text = content.get("text") or "\n".join(str(part) for part in content.get("parts") or [] if part is not None)
+        language = content.get("language") or ""
+        return f"```{language}\n{text}\n```" if text else ""
+    return ""
+
+
+def _generated_file_paths(content: dict[str, Any]) -> list[str]:
+    """File paths a code-interpreter/tool step produced (charts, downloads...)."""
+    blob = "\n".join(str(content.get(k) or "") for k in ("text", "parts"))
+    paths = re.findall(r"/mnt/data/[^\s\"')\]]+", blob)
+    return list(dict.fromkeys(p.rstrip(".,") for p in paths))
+
+
+def _replace_chatgpt_references(text: str, references: Any) -> str:
+    result = text or ""
+    if isinstance(references, list):
+        replacements: list[tuple[str, str]] = []
+        for ref in references:
+            if not isinstance(ref, dict) or ref.get("type") == "sources_footnote":
+                continue
+            matched = ref.get("matched_text")
+            if not isinstance(matched, str) or not matched.strip():
+                continue
+            label = ref.get("name") or ref.get("alt") or "source"
+            urls: list[str] = []
+            for item in ref.get("items") or []:
+                if isinstance(item, dict) and item.get("url"):
+                    urls.append(item["url"])
+            urls.extend(url for url in ref.get("safe_urls") or [] if isinstance(url, str))
+            markdown = f"[{label}]({urls[0]})" if urls else str(label)
+            replacements.append((matched, markdown))
+        for matched, markdown in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
+            result = result.replace(matched, markdown)
+    result = re.sub(r"filecite([^]+)", r"[file citation: \1]", result)
+    result = re.sub(r"cite([^]+)", r"[citation: \1]", result)
+    return result
+
+
+def _chatgpt_messages_from_linear(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Visible user/final-assistant messages from a linear_conversation list.
+
+    Backend JSON has channel=None throughout; HTML payloads use channel="final".
+    Assistant `code` in backend JSON is intermediate interpreter traffic (skip,
+    but harvest generated file paths); a `final` code answer is kept.
+    """
+    messages: list[dict[str, Any]] = []
+    pending_files: list[dict[str, str]] = []
+    for node in data.get("linear_conversation") or []:
+        message = (node or {}).get("message") or {}
+        metadata = message.get("metadata") or {}
+        if metadata.get("is_visually_hidden_from_conversation") or metadata.get("is_redacted"):
+            continue
+        role = (message.get("author") or {}).get("role")
+        content = message.get("content") or {}
+        content_type = content.get("content_type")
+        channel = message.get("channel")
+        if content_type in {"execution_output"} or (role == "assistant" and content_type == "code" and channel != "final"):
+            for path in _generated_file_paths(content):
+                item = _attachment(_kind_for(path), Path(path).name, ref=path)
+                if item not in pending_files:
+                    pending_files.append(item)
+            continue
+        if role == "user" and content_type in {"text", "multimodal_text"}:
+            text, attachments = _chatgpt_parts_to_md(content.get("parts"))
+            for att in metadata.get("attachments") or []:
+                if isinstance(att, dict):
+                    name = str(att.get("name") or att.get("file_name") or "")
+                    ref = str(att.get("id") or att.get("asset_pointer") or "")
+                    url = str(att.get("url") or att.get("download_url") or "")
+                    mime = str(att.get("mimeType") or att.get("mime_type") or "")
+                    hint = "image" if mime.startswith("image/") else "audio" if mime.startswith("audio/") else "video" if mime.startswith("video/") else ""
+                    item = _attachment(_kind_for(name, hint), name, url=url, ref="" if url else ref)
+                    if item not in attachments:
+                        attachments.append(item)
+            text = text.strip()
+            if text or attachments:
+                messages.append(_message("user", text, timestamp=_iso_time(message.get("create_time")), msg_id=message.get("id"), attachments=attachments))
+        elif role == "assistant" and channel in {None, "final"} and content_type in {"text", "multimodal_text", "code"}:
+            if content_type == "code" and channel != "final":
+                continue
+            text, attachments = _chatgpt_parts_to_md(content.get("parts")) if content_type != "code" else (_chatgpt_content_to_text(content), [])
+            text = _replace_chatgpt_references(text, metadata.get("content_references")).strip()
+            seen_refs = {(a.get("url") or a.get("ref")) for a in attachments}
+            attachments = attachments + [a for a in pending_files if (a.get("url") or a.get("ref")) not in seen_refs]
+            pending_files = []
+            if text or attachments:
+                model = metadata.get("model_slug") or metadata.get("default_model_slug") or data.get("default_model_slug")
+                messages.append(_message("assistant", text, timestamp=_iso_time(message.get("create_time")), msg_id=message.get("id"), model=model, attachments=attachments))
+    return messages
+
+
+def _chatgpt_linear_from_mapping(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Walk current_node -> root (the branch the page shows) when no linear list exists."""
+    mapping = data.get("mapping") or {}
+    node_id = data.get("current_node")
+    chain: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    while node_id and node_id in mapping and node_id not in seen:
+        seen.add(node_id)
+        entry = mapping[node_id]
+        if entry.get("message"):
+            chain.append({"message": entry["message"]})
+        node_id = entry.get("parent")
+    chain.reverse()
+    return chain
+
+
+def _extract_chatgpt(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any]:
+    # Primary: clean JSON endpoint. Fallback: turbo-stream payload in the HTML page.
+    backend_error: ShareExtractError | None = None
+    try:
+        data = client.get_json(f"https://chatgpt.com/backend-api/share/{urllib.parse.quote(parsed.share_id)}")
+        if isinstance(data, dict) and (data.get("linear_conversation") or data.get("mapping")):
+            if not data.get("linear_conversation"):
+                data = {**data, "linear_conversation": _chatgpt_linear_from_mapping(data)}
+            title = str(data.get("title") or parsed.share_id)
+            messages = _chatgpt_messages_from_linear(data)
+            return _conversation("chatgpt", parsed, title, messages, {"default_model_slug": data.get("default_model_slug"), "via": "backend-api"})
+        backend_error = ShareExtractError("ChatGPT backend-api response had no conversation mapping")
+    except ShareExtractError as exc:
+        backend_error = exc
+    raw_html = client.get_text(parsed.url)
+    try:
+        data = _get_chatgpt_share_data(_decode_react_router_table(_extract_chatgpt_stream_table(raw_html)))
+    except ShareExtractError as exc:
+        raise ShareExtractError(f"{backend_error}; HTML fallback also failed: {exc}") from exc
+    messages = _chatgpt_messages_from_linear(data)
+    title = data.get("title") or _title_from_html(raw_html) or parsed.share_id
+    return _conversation("chatgpt", parsed, str(title), messages, {"default_model_slug": data.get("default_model_slug"), "via": "html"})
+
+
+def _strip_think_blocks(text: str) -> str:
+    return re.sub(r"<think>[\s\S]*?</think>", "", text or "", flags=re.I).strip()
+
+
+_EXT_LANG = {".html": "html", ".htm": "html", ".py": "python", ".js": "javascript", ".ts": "typescript", ".tsx": "tsx", ".jsx": "jsx", ".json": "json", ".css": "css", ".md": "markdown", ".svg": "svg", ".xml": "xml", ".sh": "bash", ".csv": "csv"}
+
+
+def _fence(code: str, lang: str = "") -> str:
+    code = code.strip("\n")
+    ticks = "```"
+    while ticks in code:
+        ticks += "`"
+    return f"{ticks}{lang}\n{code}\n{ticks}"
+
+
+def _claude_media_attachment(part: dict[str, Any]) -> dict[str, str] | None:
+    """An image/audio/document content block -> attachment (data:, url, or file ref)."""
+    btype = str(part.get("type") or "")
+    if btype not in {"image", "audio", "document", "file"}:
+        return None
+    source = part.get("source") if isinstance(part.get("source"), dict) else {}
+    name = str(part.get("name") or part.get("file_name") or source.get("file_name") or "")
+    media_type = str(source.get("media_type") or part.get("media_type") or "")
+    hint = "image" if media_type.startswith("image/") or btype == "image" else "audio" if media_type.startswith("audio/") or btype == "audio" else ""
+    data = source.get("data") or part.get("data") or ""
+    url = str(source.get("url") or part.get("url") or "")
+    if data and media_type:
+        url = f"data:{media_type};base64,{data}"
+    elif not url and data:
+        url = f"data:application/octet-stream;base64,{data}"
+    ref = str(source.get("file_id") or part.get("file_id") or part.get("uuid") or "")
+    if not name and ref:
+        name = ref
+    return _attachment(_kind_for(name, hint), name or ref, url=url, ref="" if url else ref)
+
+
+def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any]:
+    api_url = f"https://claude.ai/api/chat_snapshots/{urllib.parse.quote(parsed.share_id)}?rendering_mode=messages&render_all_tools=true"
+    data = client.get_json(api_url, referer=parsed.url)
+    raw_messages = data.get("chat_messages") if isinstance(data, dict) else None
+    if not isinstance(raw_messages, list):
+        raise ShareExtractError("Claude snapshot messages were not found")
+    messages: list[dict[str, Any]] = []
+    for raw in raw_messages:
+        if not isinstance(raw, dict):
+            continue
+        sender = raw.get("sender")
+        role = "user" if sender == "human" else "assistant" if sender == "assistant" else None
+        if not role:
+            continue
+        chunks: list[str] = []
+        attachments: list[dict[str, str]] = []
+        for part in raw.get("content") or []:
+            if not isinstance(part, dict):
+                continue
+            btype = part.get("type")
+            if btype == "text":
+                chunk = _strip_think_blocks(str(part.get("text") or ""))
+                if chunk:
+                    chunks.append(chunk)
+            elif btype in {"image", "audio", "document", "file"}:
+                att = _claude_media_attachment(part)
+                if att:
+                    attachments.append(att)
+                    extracted = str(part.get("extracted_content") or part.get("text") or "")
+                    if extracted and att["kind"] == "file":
+                        chunks.append(extracted.strip())
+            elif role == "assistant" and btype == "tool_use":
+                # Only output-producing tools are visible content: artifacts and created files.
+                inp = part.get("input") if isinstance(part.get("input"), dict) else {}
+                if not any(k in inp for k in ("widget_code", "file_text", "code", "path")):
+                    continue
+                title = str(inp.get("title") or inp.get("path") or part.get("name") or "artifact")
+                code = str(inp.get("widget_code") or inp.get("file_text") or inp.get("code") or "").strip()
+                if not code:
+                    # Public snapshots redact created-file/artifact source; say so instead of an empty fence.
+                    desc = str(inp.get("description") or "").strip()
+                    note = f"### {title}\n\n_Artifact/file created in Claude"
+                    note += f" — {desc}" if desc else ""
+                    note += " (source not included in the public share snapshot)._"
+                    chunks.append(note)
+                    continue
+                ext = Path(title).suffix.lower()
+                lang = _EXT_LANG.get(ext) or ("jsx" if ("import React" in code or "useState" in code) else "html" if code.lstrip().lower().startswith(("<!doctype", "<html", "<div", "<svg")) else "")
+                chunks.append(f"### {title}\n\n{_fence(code, lang)}")
+            elif role == "assistant" and btype == "tool_result":
+                for item in part.get("content") or []:
+                    if isinstance(item, dict) and item.get("type") == "local_resource":
+                        name = str(item.get("name") or Path(str(item.get("file_path") or "")).name)
+                        attachments.append(_attachment(_kind_for(name), name, url=str(item.get("url") or ""), ref=f"local:{item.get('uuid') or item.get('file_path') or ''}"))
+        # Uploaded files/attachments metadata (extracted text is part of the query).
+        for att in raw.get("attachments") or []:
+            if not isinstance(att, dict):
+                continue
+            name = str(att.get("file_name") or att.get("name") or "")
+            extracted = str(att.get("extracted_content") or att.get("text") or "").strip()
+            if extracted:
+                chunks.append(f"**{name}:**\n\n{extracted}" if name else extracted)
+            elif name:
+                attachments.append(_attachment(_kind_for(name, str(att.get("file_type") or "")), name, url=str(att.get("url") or ""), ref=str(att.get("file_id") or att.get("id") or "")))
+        for f in raw.get("files") or []:
+            if isinstance(f, dict):
+                name = str(f.get("file_name") or f.get("name") or "")
+                url = str(f.get("url") or f.get("download_url") or "")
+                ref = "" if url else str(f.get("file_id") or f.get("id") or "")
+                if name or ref:
+                    attachments.append(_attachment(_kind_for(name), name or ref, url=url, ref=ref))
+        text = "\n\n".join(chunks).strip()
+        if text or attachments:
+            messages.append(_message(role, text, timestamp=_iso_time(raw.get("created_at")), msg_id=raw.get("uuid"), model=raw.get("model") if role == "assistant" else None, attachments=attachments))
+    return _conversation("claude", parsed, str(data.get("snapshot_name") or parsed.share_id), messages, {"conversation_uuid": data.get("conversation_uuid"), "raw_api_url": api_url})
+
+
+def _extract_wiz_value(raw_html: str, key: str) -> str:
+    match = re.search(rf'"{re.escape(key)}"\s*:\s*"([^"]+)"', raw_html)
+    if not match:
+        raise ShareExtractError(f"Gemini WIZ_global_data.{key} was not found")
+    return match.group(1)
+
+
+def _parse_batchexecute_response(raw: str, rpcid: str) -> Any:
+    for line in raw.splitlines():
+        if not line.startswith("[["):
+            continue
+        try:
+            rows = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        for row in rows:
+            if isinstance(row, list) and len(row) >= 3 and row[0] == "wrb.fr" and row[1] == rpcid:
+                return None if row[2] is None else json.loads(row[2])
+    raise ShareExtractError(f"Gemini batchexecute payload {rpcid} was not found")
+
+
+def _gemini_prompt_text(prompt: Any) -> str:
+    if isinstance(prompt, list) and prompt and isinstance(prompt[0], list):
+        return "\n".join(item for item in prompt[0] if isinstance(item, str))
+    return ""
+
+
+def _gemini_answer_text(answer_block: Any) -> tuple[str, str | None]:
+    if not isinstance(answer_block, list) or not answer_block:
+        return "", None
+    candidate = answer_block[0][0] if isinstance(answer_block[0], list) and answer_block[0] else None
+    if not isinstance(candidate, list):
+        return "", None
+    response_id = str(candidate[0]) if candidate and candidate[0] is not None else None
+    text = "\n".join(str(item) for item in candidate[1] if isinstance(item, str)) if len(candidate) > 1 and isinstance(candidate[1], list) else ""
+    return text, response_id
+
+
+def _collect_media_urls(node: Any, out: list[tuple[str, str]], seen: set[str]) -> None:
+    """Recursively collect (filename, url) image/media pairs from a JSPB payload.
+
+    Generated images appear as [..., "name.png", "https://lh3.googleusercontent...", ...]
+    sibling strings deep inside the candidate; user uploads likewise in prompt data.
+    """
+    if isinstance(node, list):
+        for i, item in enumerate(node):
+            if isinstance(item, str) and item.startswith(("https://lh3.googleusercontent.", "data:image/")) and item not in seen:
+                seen.add(item)
+                name = ""
+                for j in range(max(0, i - 3), i):
+                    prev = node[j]
+                    if isinstance(prev, str) and Path(prev).suffix.lower() in _IMAGE_EXTS | _AUDIO_EXTS | _VIDEO_EXTS:
+                        name = prev
+                        break
+                if not name:
+                    name = Path(urllib.parse.urlparse(item).path).name or "image"
+                out.append((name, item))
+            _collect_media_urls(item, out, seen)
+    elif isinstance(node, dict):
+        for value in node.values():
+            _collect_media_urls(value, out, seen)
+
+
+def _extract_gemini(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any]:
+    source_url = parsed.url
+    if parsed.needs_resolve:
+        final_url, raw_html = client.get_text_final_url(parsed.url)
+        reparsed = detect_share_url(final_url)
+        if reparsed and reparsed.service == "gemini" and not reparsed.needs_resolve:
+            parsed = reparsed
+        else:
+            raise ShareExtractError(f"could not resolve Gemini short link {source_url} (final: {final_url})")
+    else:
+        raw_html = client.get_text(parsed.url)
+    bl = _extract_wiz_value(raw_html, "cfb2h")
+    fsid = _extract_wiz_value(raw_html, "FdrFJe")
+    rpcid = "ujx1Bf"
+    query = urllib.parse.urlencode({"rpcids": rpcid, "source-path": f"/share/{parsed.share_id}", "bl": bl, "f.sid": fsid, "hl": "en-US", "_reqid": "325091", "rt": "c"})
+    endpoint = f"https://gemini.google.com/_/BardChatUi/data/batchexecute?{query}"
+    f_req = json.dumps([[[rpcid, json.dumps([None, parsed.share_id, [4]], separators=(",", ":")), None, "generic"]]], separators=(",", ":"))
+    payload = _parse_batchexecute_response(client.post_form(endpoint, {"f.req": f_req}, referer=parsed.url), rpcid)
+    root = payload[0] if isinstance(payload, list) and payload else None
+    if not isinstance(root, list) or not isinstance(root[1] if len(root) > 1 else None, list):
+        raise ShareExtractError("Gemini conversation turns were not found")
+    meta = root[2] if len(root) > 2 and isinstance(root[2], list) else []
+    title = meta[1] if len(meta) > 1 and isinstance(meta[1], str) and meta[1] else (_title_from_html(raw_html) or parsed.share_id)
+    messages: list[dict[str, Any]] = []
+    for turn in root[1]:
+        if not isinstance(turn, list) or len(turn) < 4:
+            continue
+        turn_ids = turn[0] if isinstance(turn[0], list) else []
+        turn_id = turn_ids[1] if len(turn_ids) > 1 else None
+        timestamp = _iso_time(turn[4] if len(turn) > 4 else None)
+        user_text = _gemini_prompt_text(turn[2]).strip()
+        uploads: list[tuple[str, str]] = []
+        _collect_media_urls(turn[2], uploads, set())
+        user_atts = [_attachment(_kind_for(name), name, url=url) for name, url in uploads if url not in user_text]
+        if user_text or user_atts:
+            messages.append(_message("user", user_text, timestamp=timestamp, msg_id=turn_id, attachments=user_atts))
+        answer_text, response_id = _gemini_answer_text(turn[3])
+        answer_text = answer_text.strip()
+        pairs: list[tuple[str, str]] = []
+        _collect_media_urls(turn[3], pairs, set())
+        used: set[str] = set()
+        for index, (name, url) in enumerate(pairs):
+            placeholder = f"http://googleusercontent.com/image_generation_content/{index}"
+            if placeholder in answer_text:
+                answer_text = answer_text.replace(placeholder, f"![{name}]({url})")
+                used.add(url)
+        leftovers = [_attachment(_kind_for(name), name, url=url) for name, url in pairs if url not in used]
+        if answer_text or leftovers:
+            messages.append(_message("assistant", answer_text, timestamp=timestamp, msg_id=response_id, attachments=leftovers))
+    title = str(title).strip()
+    if not title or len(title) > 120 or title.startswith("{"):
+        # Share-page titles for image chats are the raw prompt JSON; derive a short title instead.
+        first_user = next((m["content"] for m in messages if m["role"] == "user" and m["content"].strip()), "")
+        title = parsed.share_id
+        for ln in first_user.splitlines():
+            cand = ln.strip().lstrip('{"').strip()
+            if '": "' in cand:
+                cand = cand.split('": "', 1)[1].strip().rstrip('",')
+            elif '":' in cand:
+                continue  # JSON key line, not prose
+            if len(cand) >= 20:
+                title = (cand[:90].rstrip() + "…") if len(cand) > 90 else cand
+                break
+    conversation = _conversation("gemini", parsed, title, messages, {"rpcid": rpcid})
+    conversation["source_url"] = source_url  # keep the link the user pasted
+    return conversation
+
+
+def extract_share(url: str, *, client: HttpClient | None = None) -> dict[str, Any]:
+    parsed = _require_supported(url)
+    client = client or HttpClient()
+    match parsed.service:
+        case "chatgpt":
+            return _extract_chatgpt(parsed, client)
+        case "claude":
+            return _extract_claude(parsed, client)
+        case "gemini":
+            return _extract_gemini(parsed, client)
+        case unreachable:
+            raise AssertionError(unreachable)  # ServiceName is a closed Literal
+
+
+_SERVICE_LABEL = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini"}
+_ROLE_LABEL = {"user": "User", "assistant": "Assistant"}
+
+
+def slugify(title: str, fallback: str = "chat") -> str:
+    slug = re.sub(r"[\W_]+", "-", unicodedata.normalize("NFKD", title), flags=re.UNICODE).strip("-").lower()
+    slug = slug[:80].strip("-")
+    return slug or fallback
+
+
+def unique_path(directory: Path, stem: str, suffix: str) -> Path:
+    candidate = directory / f"{stem}{suffix}"
+    n = 2
+    while candidate.exists():
+        candidate = directory / f"{stem}-{n}{suffix}"
+        n += 1
+    return candidate
+
+
+def _attachment_ref(att: dict[str, str]) -> str:
+    return att.get("url") or att.get("ref") or ""
+
+
+def _safe_asset_name(index: int, name: str, fallback: str) -> str:
+    base = Path(name).name if name else fallback
+    base = re.sub(r"[^\w.\-]+", "-", base, flags=re.UNICODE).strip("-.") or fallback
+    return f"{index:02d}-{base}"
+
+
+def prepare_assets(
+    conversation: dict[str, Any],
+    *,
+    client: HttpClient,
+    md_path: Path | None,
+    download: bool,
+) -> tuple[dict[str, str], list[str]]:
+    """Map attachment url/ref -> display target for the markdown.
+
+    - data: URIs are materialised to <stem>_assets/ when writing to a file.
+    - http(s) URLs are downloaded only when *download* is set (efficient default:
+      keep remote links); failures keep the remote link and warn.
+    Returns (mapping keyed by (url or ref), warnings).
+    """
+    mapping: dict[str, str] = {}
+    warnings: list[str] = []
+    if md_path is None:
+        return mapping, warnings
+    asset_dir = md_path.parent / f"{md_path.stem}_assets"
+    counter = 0
+    seen: set[str] = set()
+    for message in conversation.get("messages") or []:
+        for att in message.get("attachments") or []:
+            url, ref = att.get("url") or "", att.get("ref") or ""
+            key = url or ref
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            if url.startswith("data:"):
+                header, _, payload = url.partition(",")
+                mime = header[5:].split(";")[0] or "application/octet-stream"
+                ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/svg+xml": ".svg"}.get(mime, Path(att.get("name") or "").suffix or ".bin")
+                counter += 1
+                dest = asset_dir / _safe_asset_name(counter, att.get("name") or f"asset{ext}", f"asset{ext}")
+                if dest.suffix.lower() not in _IMAGE_EXTS | _AUDIO_EXTS | _VIDEO_EXTS and not dest.suffix:
+                    dest = dest.with_suffix(ext)
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(base64.b64decode(payload, validate=False))
+                    mapping[key] = dest.relative_to(md_path.parent).as_posix()
+                except Exception as exc:
+                    warnings.append(f"could not save data attachment {att.get('name') or key[:40]}: {exc}")
+            elif download and url.startswith(("http://", "https://")):
+                counter += 1
+                name = att.get("name") or Path(urllib.parse.urlparse(url).path).name or "file"
+                dest = asset_dir / _safe_asset_name(counter, name, "file")
+                if client.download(url, dest):
+                    mapping[key] = dest.relative_to(md_path.parent).as_posix()
+                else:
+                    warnings.append(f"download failed, keeping remote link: {url}")
+    if download:
+        # Inline markdown images (e.g. Gemini lh3 generations substituted into text).
+        for message in conversation.get("messages") or []:
+            for alt, url in re.findall(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)", str(message.get("content") or "")):
+                if url in seen:
+                    continue
+                seen.add(url)
+                counter += 1
+                name = Path(alt).name if "." in alt else Path(urllib.parse.urlparse(url).path).name or alt or "image"
+                dest = asset_dir / _safe_asset_name(counter, name, "image")
+                if client.download(url, dest):
+                    mapping[url] = dest.relative_to(md_path.parent).as_posix()
+                else:
+                    warnings.append(f"download failed, keeping remote link: {url}")
+    return mapping, warnings
+
+
+def _render_attachment(att: dict[str, str], mapping: dict[str, str]) -> str:
+    kind = att.get("kind") or "file"
+    name = att.get("name") or att.get("ref") or "attachment"
+    key = _attachment_ref(att)
+    target = mapping.get(key)
+    url = target or att.get("url") or ""
+    ref = att.get("ref") or ""
+    alt = name.replace("]", "")
+    if kind == "image":
+        if url:
+            return f"![{alt}](<{url}>)" if " " in url or "(" in url else f"![{alt}]({url})"
+        return f"![{alt}]({ref})" if ref and "://" in ref else f"🖼️ Image: `{name}`" + (f" (asset `{ref}` — no public URL in share payload)" if ref else "")
+    if kind == "audio":
+        if url:
+            return f"🎙️ Audio: [{alt}](<{url}>)" if " " in url else f"🎙️ Audio: [{alt}]({url})"
+        return f"🎙️ Audio: `{name}`" + (f" (asset `{ref}` — no public URL in share payload)" if ref else " (no public URL in share payload)")
+    if kind == "video":
+        if url:
+            return f"🎬 Video: [{alt}]({url})"
+        return f"🎬 Video: `{name}`" + (f" (asset `{ref}`)" if ref else "")
+    if url:
+        return f"📎 [{alt}]({url})"
+    return f"📎 `{name}`" + (f" (asset `{ref}`)" if ref else "")
+
+
+def to_markdown(conversation: dict[str, Any], *, asset_map: dict[str, str] | None = None) -> str:
+    asset_map = asset_map or {}
+    title = str(conversation.get("title") or conversation["share_id"]).replace("\n", " ").strip()
+    lines = [
+        f"# {title}",
+        "",
+        f"> Source: {conversation['source_url']}",
+        f"> Service: {_SERVICE_LABEL.get(conversation['service'], conversation['service'])}",
+        f"> Exported: {date.today().isoformat()}",
+        "",
+    ]
+    for message in conversation.get("messages") or []:
+        role = _ROLE_LABEL.get(str(message.get("role")), str(message.get("role") or ""))
+        lines.append(f"## {role}")
+        meta = " · ".join(str(x) for x in (message.get("timestamp"), message.get("model")) if x)
+        if meta:
+            lines.extend(["", f"_{meta}_"])
+        content = str(message.get("content") or "").strip()
+        if content and asset_map:
+            content = re.sub(r"\]\((https?://[^)\s]+)\)", lambda mo: f"]({asset_map[mo.group(1)]})" if mo.group(1) in asset_map else mo.group(0), content)
+        if content:
+            lines.extend(["", content])
+        for att in message.get("attachments") or []:
+            lines.extend(["", _render_attachment(att, asset_map)])
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def to_json_text(conversation: dict[str, Any], *, pretty: bool = False) -> str:
+    return json.dumps(conversation, ensure_ascii=False, indent=2 if pretty else None)
+
+
+def _write_one(
+    url: str,
+    *,
+    output: str | None,
+    fmt: str,
+    pretty: bool,
+    download_assets: bool,
+    client: HttpClient,
+) -> Path | None:
+    conversation = extract_share(url, client=client)
+    suffix = ".json" if fmt == "json" else ".md"
+    stdout_mode = output == "-"
+    if output and not stdout_mode:
+        out_path = Path(output).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    elif stdout_mode:
+        out_path = None
+    else:
+        out_path = unique_path(Path.cwd(), slugify(str(conversation["title"]), str(conversation["share_id"])), suffix)
+
+    asset_map: dict[str, str] = {}
+    if out_path is not None and fmt == "markdown":
+        asset_map, warnings = prepare_assets(conversation, client=client, md_path=out_path, download=download_assets)
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+    text = to_json_text(conversation, pretty=pretty) if fmt == "json" else to_markdown(conversation, asset_map=asset_map)
+    if out_path is None:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        return None
+    out_path.write_text(text, encoding="utf-8")
+    return out_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="sharechat2md",
+        description="Convert public ChatGPT/Claude/Gemini share links to Markdown (visible conversation, images/audio/files preserved).",
+    )
+    parser.add_argument("urls", nargs="+", help="Share URL(s): chatgpt.com/share/..., claude.ai/share/..., gemini.google.com/share/..., share.gemini.google/..., g.co/gemini/share/...")
+    parser.add_argument("-o", "--output", help="Output file ('-' = stdout, default: auto-named from title in cwd)")
+    parser.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format (default: markdown)")
+    parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
+    parser.add_argument("--download-assets", action="store_true", help="Download http(s) image/audio/file attachments into <name>_assets/ and link locally (data: attachments are always saved when writing a file)")
+    args = parser.parse_args(argv)
+    if len(args.urls) > 1 and args.output:
+        parser.error("-o/--output can only be used with a single URL")
+    client = HttpClient()
+    failures = 0
+    for url in args.urls:
+        try:
+            written = _write_one(url, output=args.output, fmt=args.format, pretty=args.pretty, download_assets=args.download_assets, client=client)
+            if written is not None:
+                print(f"wrote {written}", file=sys.stderr)
+        except ShareExtractError as exc:
+            failures += 1
+            print(f"error: {exc}", file=sys.stderr)
+    return 2 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
