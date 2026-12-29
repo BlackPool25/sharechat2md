@@ -263,5 +263,112 @@ class RobustnessTests(unittest.TestCase):
         self.assertTrue(parsed2.url.startswith("https://"))
 
 
+class _FakeResponse:
+    def __init__(self, body: bytes = b"{}", url: str = "https://x/"):
+        self._body, self._url, self._pos = body, url, 0
+
+    def read(self, n: int = -1) -> bytes:
+        if self._pos >= len(self._body):
+            return b""
+        chunk = self._body[self._pos:self._pos + (n if n > 0 else len(self._body))]
+        self._pos += len(chunk)
+        return chunk
+
+    def geturl(self) -> str:
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class _ScriptedOpener:
+    """open() replays a script: HTTPError instances to raise, then a response."""
+
+    def __init__(self, script):
+        self.script, self.calls = list(script), 0
+
+    def open(self, req, timeout=None):
+        self.calls += 1
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def _http_error(code: int, retry_after: str | None = None):
+    import urllib.error
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    return urllib.error.HTTPError("https://x/", code, "err", headers, None)
+
+
+class EfficiencyTests(unittest.TestCase):
+    def test_retry_on_503_then_success_honors_retry_after(self):
+        from unittest.mock import patch
+        client = m.HttpClient()
+        client.opener = _ScriptedOpener([_http_error(503, "0"), _FakeResponse(b"ok")])
+        with patch.object(m.time, "sleep", lambda s: None) as slp:
+            body = client.request("https://example.com/x")
+        self.assertEqual(body, b"ok")
+        self.assertEqual(client.opener.calls, 2)
+
+    def test_no_retry_on_403_status_attached(self):
+        from unittest.mock import patch
+        client = m.HttpClient()
+        client.opener = _ScriptedOpener([_http_error(403)])
+        with patch.object(m.time, "sleep", lambda s: None):
+            with self.assertRaises(m.ShareExtractError) as ctx:
+                client.request("https://example.com/x")
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(client.opener.calls, 1)
+
+    def test_chatgpt_status_403_skips_html_fallback(self):
+        class C(m.HttpClient):
+            def __init__(self):
+                super().__init__()
+                self.html_calls = 0
+
+            def get_json(self, url, *, referer=None):
+                raise m.ShareExtractError("HTTP 403", status=403)
+
+            def get_text(self, url, *, referer=None):
+                self.html_calls += 1
+                return "<html></html>"
+
+        client = C()
+        parsed = m.detect_share_url("https://chatgpt.com/share/abc")
+        with self.assertRaises(m.ShareExtractError):
+            m._extract_chatgpt(parsed, client)
+        self.assertEqual(client.html_calls, 0)
+
+    def test_parallel_asset_downloads_all_mapped_in_order(self):
+        import threading
+        conv = {"messages": [{"attachments": [
+            {"kind": "image", "name": f"p{i}.png", "url": f"https://img.example/p{i}.png", "ref": ""} for i in range(6)
+        ]}]}
+        calls: list[str] = []
+        lock = threading.Lock()
+
+        class C(m.HttpClient):
+            def download(self, url, dest):
+                with lock:
+                    calls.append(url)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"x")
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            mapping, warnings = m.prepare_assets(conv, client=C(), md_path=Path(td) / "c.md", download=True)
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(mapping), 6)
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(list(mapping.values())[0].endswith("01-p0.png"))
+
+    def test_main_exit_code_1_on_bad_url(self):
+        self.assertEqual(m.main(["not-a-share-url"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

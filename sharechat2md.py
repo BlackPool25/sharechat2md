@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import html
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -37,6 +38,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -64,6 +66,20 @@ MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
 
 ServiceName = Literal["chatgpt", "claude", "gemini"]
+
+
+_RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
+def _retry_delay(exc: Any, attempt: int) -> float:
+    headers = getattr(exc, "headers", None) or getattr(exc, "hdrs", None)
+    retry_after = headers.get("Retry-After") if headers is not None else None
+    if retry_after is not None:
+        try:
+            return min(float(retry_after), 10.0)
+        except (TypeError, ValueError):
+            pass
+    return float(2 ** attempt)
 
 
 @dataclass(frozen=True)
@@ -100,17 +116,38 @@ class HttpClient:
         return b"".join(chunks)
 
     def _fetch(self, url: str, headers: dict[str, str], *, params: dict[str, Any] | None = None) -> tuple[str, bytes]:
-        """One GET with scheme check, total deadline, and size cap. Returns (final_url, body)."""
+        """GET with scheme check, total deadline, size cap, and transient retries.
+
+        Retries (max 2, backoff honoring Retry-After) only on 429/5xx and
+        connection/timeout errors — never on 401/403/404, so dead or walled
+        shares fail fast. Returns (final_url, body).
+        """
         if urllib.parse.urlparse(url).scheme not in {"http", "https"}:
             raise ShareExtractError(f"refusing non-http(s) URL: {url}")
-        req = urllib.request.Request(url, headers=headers, **(params or {}))
-        try:
-            with self.opener.open(req, timeout=self.timeout) as response:
-                return response.geturl(), self._read_capped(response, self._deadline(), MAX_RESPONSE_BYTES)
-        except ShareExtractError:
-            raise
-        except Exception as exc:  # urllib wraps useful network details in several exception types.
-            raise ShareExtractError(f"request failed for {url}: {exc}") from exc
+        last_error: ShareExtractError | None = None
+        for attempt in range(3):
+            req = urllib.request.Request(url, headers=headers, **(params or {}))
+            try:
+                with self.opener.open(req, timeout=self.timeout) as response:
+                    return response.geturl(), self._read_capped(response, self._deadline(), MAX_RESPONSE_BYTES)
+            except urllib.error.HTTPError as exc:
+                last_error = ShareExtractError(f"request failed for {url}: HTTP {exc.code} {exc.reason}", status=exc.code)
+                if exc.code not in _RETRY_STATUSES or attempt == 2:
+                    raise last_error from exc
+                time.sleep(_retry_delay(exc, attempt))
+            except ShareExtractError as exc:
+                last_error = exc
+                if "timed out" not in str(exc) or attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                last_error = ShareExtractError(f"request failed for {url}: {exc}")
+                if attempt == 2:
+                    raise last_error from exc
+                time.sleep(2 ** attempt)
+            except Exception as exc:  # urllib wraps useful network details in several exception types.
+                raise ShareExtractError(f"request failed for {url}: {exc}") from exc
+        raise last_error or ShareExtractError(f"request failed for {url}")
 
     def request(
         self,
@@ -150,40 +187,63 @@ class HttpClient:
         )
         return final_url, body.decode("utf-8", errors="replace")
 
-    def download(self, url: str, dest: Path) -> str | None:
-        """Stream *url* to *dest* via a .part file; return None on success, error string on failure.
-
-        Never touches a pre-existing *dest* on failure, and refuses non-http(s) URLs.
-        """
-        if urllib.parse.urlparse(url).scheme not in {"http", "https"}:
-            return f"refusing non-http(s) download: {url}"
-        part = dest.with_name(dest.name + ".part")
+    def _download_attempt(self, url: str, part: Path) -> tuple[str | None, bool, float]:
+        """One download attempt into *part*. Returns (error, transient, retry_delay)."""
         try:
-            if part.is_symlink():
-                part.unlink()
-            dest.parent.mkdir(parents=True, exist_ok=True)
             req = urllib.request.Request(url, headers={"User-Agent": self.user_agent})
             deadline = time.monotonic() + max(120.0, self.timeout * 8)
             total = 0
-            with self.opener.open(req, timeout=self.timeout) as response, part.open("wb") as out:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response, part.open("wb") as out:
                 while True:
                     if time.monotonic() > deadline:
-                        raise ShareExtractError("download timed out (total deadline exceeded)")
+                        return ("download timed out (total deadline exceeded)", True, 1.0)
                     chunk = response.read(1024 * 64)
                     if not chunk:
                         break
                     total += len(chunk)
                     if total > MAX_DOWNLOAD_BYTES:
-                        raise ShareExtractError("download exceeds size limit (256 MiB)")
+                        return ("download exceeds size limit (256 MiB)", False, 0.0)
                     out.write(chunk)
-            os.replace(part, dest)
-            return None
+            return (None, False, 0.0)
+        except urllib.error.HTTPError as exc:
+            return (f"HTTP {exc.code} {exc.reason}", exc.code in _RETRY_STATUSES, _retry_delay(exc, 0))
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            return (f"{exc}", True, 1.0)
         except Exception as exc:
+            return (f"{exc}", False, 0.0)
+
+    def download(self, url: str, dest: Path) -> str | None:
+        """Stream *url* to *dest* via a .part file (thread-safe: plain urlopen, no shared opener).
+
+        Retries transient failures twice. Returns None on success, error string on
+        failure; never touches a pre-existing *dest* on failure.
+        """
+        if urllib.parse.urlparse(url).scheme not in {"http", "https"}:
+            return f"refusing non-http(s) download: {url}"
+        part = dest.with_name(dest.name + ".part")
+        error: str | None = "download failed"
+        for attempt in range(3):
+            try:
+                if part.is_symlink():
+                    part.unlink()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return f"{exc}"
+            error, transient, delay = self._download_attempt(url, part)
+            if error is None:
+                try:
+                    os.replace(part, dest)
+                    return None
+                except OSError as exc:
+                    return f"{exc}"
             try:
                 part.unlink(missing_ok=True)
             except OSError:
                 pass
-            return f"{exc}"
+            if not transient or attempt == 2:
+                break
+            time.sleep(delay if attempt == 0 else max(delay, 2.0))
+        return error
 
     def get_json(self, url: str, *, referer: str | None = None) -> Any:
         body = self.request(url, accept="application/json,*/*", referer=referer)
@@ -583,6 +643,8 @@ def _extract_chatgpt(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, An
         backend_error = ShareExtractError("ChatGPT backend-api response had no conversation mapping")
     except (ShareExtractError, AttributeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         backend_error = exc if isinstance(exc, ShareExtractError) else ShareExtractError(f"ChatGPT backend-api parse failed: {exc}")
+    if isinstance(backend_error, ShareExtractError) and backend_error.status in {401, 403, 429, 500, 502, 503, 504}:
+        raise ShareExtractError(f"{backend_error} (not falling back to HTML for HTTP {backend_error.status})") from backend_error
     try:
         raw_html = client.get_text(parsed.url)
     except ShareExtractError as exc:
@@ -962,6 +1024,7 @@ def prepare_assets(
         return mapping, warnings
     counter = 0
     seen: set[str] = set()
+    jobs: list[tuple[str, str, Path]] = []  # (mapping key, url, dest) — downloaded in parallel below
     for message in conversation.get("messages") or []:
         for att in message.get("attachments") or []:
             url, ref = att.get("url") or "", att.get("ref") or ""
@@ -992,12 +1055,7 @@ def prepare_assets(
             elif download and url.startswith(("http://", "https://")):
                 counter += 1
                 name = att.get("name") or Path(urllib.parse.urlparse(url).path).name or "file"
-                dest = asset_dir / _safe_asset_name(counter, name, "file")
-                error = client.download(url, dest)
-                if error is None:
-                    mapping[key] = dest.relative_to(md_path.parent).as_posix()
-                else:
-                    warnings.append(f"download failed ({error}), keeping remote link: {url}")
+                jobs.append((key, url, asset_dir / _safe_asset_name(counter, name, "file")))
     if download:
         # Inline markdown images (e.g. Gemini lh3 generations substituted into text).
         for message in conversation.get("messages") or []:
@@ -1007,12 +1065,19 @@ def prepare_assets(
                 seen.add(url)
                 counter += 1
                 name = Path(alt).name if "." in alt else Path(urllib.parse.urlparse(url).path).name or alt or "image"
-                dest = asset_dir / _safe_asset_name(counter, name, "image")
-                error = client.download(url, dest)
-                if error is None:
-                    mapping[url] = dest.relative_to(md_path.parent).as_posix()
-                else:
-                    warnings.append(f"download failed ({error}), keeping remote link: {url}")
+                jobs.append((url, url, asset_dir / _safe_asset_name(counter, name, "image")))
+    if jobs:
+        def _run(job: tuple[str, str, Path]) -> tuple[str, str, Path, str | None]:
+            key, job_url, dest = job
+            return key, job_url, dest, client.download(job_url, dest)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_run, jobs))  # map preserves job order for deterministic warnings/mapping
+        for key, job_url, dest, error in results:
+            if error is None:
+                mapping[key] = dest.relative_to(md_path.parent).as_posix()
+            else:
+                warnings.append(f"download failed ({error}), keeping remote link: {job_url}")
     return mapping, warnings
 
 
@@ -1125,6 +1190,8 @@ def _write_one(
         out_path = unique_path(Path.cwd(), slugify(str(conversation["title"]), str(conversation["share_id"])), suffix)
         exclusive = True
 
+    if download_assets and (fmt != "markdown" or out_path is None):
+        print("warning: --download-assets ignored (only applies when writing a Markdown file)", file=sys.stderr)
     asset_map: dict[str, str] = {}
     if out_path is not None and fmt == "markdown":
         asset_map, warnings = prepare_assets(conversation, client=client, md_path=out_path, download=download_assets)
@@ -1160,12 +1227,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format (default: markdown)")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
     parser.add_argument("--download-assets", action="store_true", help="Download http(s) image/audio/file attachments into <name>_assets/ and link locally (data: attachments are always saved when writing a file)")
+    parser.add_argument("--timeout", type=float, default=40.0, help="Per-request timeout in seconds (default: 40)")
     args = parser.parse_args(argv)
     if args.output == "":
         parser.error("-o/--output must not be empty (use -o - for stdout)")
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
     if len(args.urls) > 1 and args.output is not None:
         parser.error("-o/--output can only be used with a single URL")
-    client = HttpClient()
+    client = HttpClient(timeout=args.timeout)
     failures = 0
     for url in args.urls:
         try:
@@ -1175,7 +1245,9 @@ def main(argv: list[str] | None = None) -> int:
         except (ShareExtractError, OSError, UnicodeError) as exc:
             failures += 1
             print(f"error: {url}: {exc}", file=sys.stderr)
-    return 2 if failures else 0
+    if len(args.urls) > 1:
+        print(f"{len(args.urls) - failures}/{len(args.urls)} URLs succeeded", file=sys.stderr)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
