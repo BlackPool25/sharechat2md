@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="sharechat2md — chat bubbles becoming a Markdown document" width="100%">
+  <img src="https://raw.githubusercontent.com/BlackPool25/sharechat2md/main/assets/banner.svg" alt="sharechat2md — chat bubbles becoming a Markdown document" width="100%">
 </p>
 
 <p align="center">
-  <img src="assets/logo.svg" alt="" width="96">
+  <img src="https://raw.githubusercontent.com/BlackPool25/sharechat2md/main/assets/logo.svg" alt="" width="96">
 </p>
 
 <h1 align="center">sharechat2md</h1>
@@ -31,7 +31,7 @@
   <a href="#example-output">Example output</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#limitations">Limitations</a> ·
-  <a href="docs/providers.md">Provider docs</a>
+  <a href="https://github.com/BlackPool25/sharechat2md/blob/main/docs/providers.md">Provider docs</a>
 </p>
 
 ---
@@ -230,7 +230,7 @@ network (`--from-file`); anything a direct fetch cannot reach can alternatively
 arrive via the `capture` bookmarklet from your own browser session.
 
 Implementation notes, payload shapes, and where to extend for new providers or
-content types: [`docs/providers.md`](docs/providers.md).
+content types: [`docs/providers.md`](https://github.com/BlackPool25/sharechat2md/blob/main/docs/providers.md).
 
 ## Limitations
 
@@ -280,7 +280,7 @@ sharechat2md/
 ```
 
 Contributions welcome — keep the tool dependency-free and single-file; add a
-test beside any parser change (see [`docs/providers.md`](docs/providers.md)).
+test beside any parser change (see [`docs/providers.md`](https://github.com/BlackPool25/sharechat2md/blob/main/docs/providers.md)).
 
 ## License
 
