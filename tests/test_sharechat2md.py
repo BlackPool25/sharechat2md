@@ -560,5 +560,56 @@ class OfflineFileTests(unittest.TestCase):
             self.assertEqual(conv["messages"][0]["content"], "q")
 
 
+class GrokTests(unittest.TestCase):
+    def _payload(self):
+        card = json.dumps({"id": "c1", "url": "https://ex.example/src"})
+        return {
+            "conversation": {"conversationId": "conv-1", "title": "Grok Chat"},
+            "responses": [
+                {"responseId": "r1", "sender": "human", "createTime": "2026-01-01T00:00:00Z", "message": "question?"},
+                {"responseId": "r2", "sender": "ASSISTANT", "createTime": "2026-01-01T00:01:00Z", "model": "grok-x",
+                 "message": 'answer <grok:render card_id="c1" type="render_inline_citation">x</grok:render> end',
+                 "cardAttachmentsJson": [card],
+                 "webSearchResults": [{"url": "https://ex.example/src", "title": "Example Source"}],
+                 "generatedImageUrls": ["https://img.example/chart.png"],
+                 "fileAttachments": [{"fileId": "f1", "name": "data.csv"}],
+                 "partial": True,
+                 "steps": [
+                     {"text": ["Searching the web"], "tags": ["header"]},
+                     {"text": ['<xai:tool_usage_card><xai:tool_name>web_search</xai:tool_name><xai:tool_args><![CDATA[{"query":"q"}]]></xai:tool_args></xai:tool_usage_card>']},
+                 ]},
+            ],
+        }
+
+    def test_detect_and_parse(self):
+        parsed = m.detect_share_url("https://grok.com/share/bGVnYWN5_abc-123")
+        self.assertEqual((parsed.service, parsed.share_id), ("grok", "bGVnYWN5_abc-123"))
+        conv = m._grok_from_payload(self._payload(), parsed)
+        self.assertEqual(conv["title"], "Grok Chat")
+        user, asst = conv["messages"]
+        self.assertEqual((user["role"], asst["role"]), ("user", "assistant"))
+        self.assertIn("[[1]](https://ex.example/src)", asst["content"])
+        self.assertEqual(asst["sources"], [{"n": 1, "label": "Example Source", "url": "https://ex.example/src"}])
+        self.assertIn("Searching the web", asst["thinking"])
+        self.assertEqual(asst["tools"][0]["name"], "web_search")
+        kinds = {(a["kind"], a["name"]) for a in asst["attachments"]}
+        self.assertIn(("image", "chart.png"), kinds)
+        self.assertIn(("file", "data.csv"), kinds)
+        self.assertTrue(any(f["code"] == "message_content_withheld" for f in conv["findings"]))
+
+    def test_empty_responses_rejected(self):
+        parsed = m.detect_share_url("https://grok.com/share/x_1")
+        with self.assertRaises(m.ShareExtractError):
+            m._grok_from_payload({"conversation": {"title": "t"}, "responses": []}, parsed)
+
+    def test_from_file_and_verify(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "grok.json"
+            p.write_text(json.dumps(self._payload()), encoding="utf-8")
+            conv = m.extract_from_file("https://grok.com/share/bGVnYWN5_abc-123", p)
+        self.assertEqual(conv["service"], "grok")
+        self.assertEqual(m.verify_conversation(conv), [])
+
+
 if __name__ == "__main__":
     unittest.main()

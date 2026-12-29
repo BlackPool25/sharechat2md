@@ -65,7 +65,7 @@ class ShareExtractError(RuntimeError):
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
 
-ServiceName = Literal["chatgpt", "claude", "gemini"]
+ServiceName = Literal["chatgpt", "claude", "gemini", "grok"]
 
 
 _RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -288,6 +288,8 @@ def detect_share_url(value: str) -> ParsedShareUrl | None:
         return ParsedShareUrl("gemini", parts[2], f"https://gemini.google.com/share/{parts[2]}")
     if host in {"share.gemini.google", "www.share.gemini.google"} and len(parts) >= 1:
         return ParsedShareUrl("gemini", parts[0], clean_url, needs_resolve=True)
+    if host in {"grok.com", "www.grok.com"} and len(parts) >= 2 and parts[0] == "share":
+        return ParsedShareUrl("grok", parts[1], clean_url)
     return None
 
 
@@ -296,7 +298,7 @@ def _require_supported(url: str) -> ParsedShareUrl:
     if not parsed:
         raise ShareExtractError(
             "supported URLs: chatgpt.com/share/<id>, claude.ai/share/<id>, gemini.google.com/share/<id>, "
-            "share.gemini.google/<token>, g.co/gemini/share/<id>"
+            "share.gemini.google/<token>, g.co/gemini/share/<id>, grok.com/share/<id>"
         )
     return parsed
 
@@ -1202,6 +1204,141 @@ def _gemini_from_payload(payload: Any, parsed: ParsedShareUrl, source_url: str, 
     return conversation
 
 
+def _grok_attachment(item: Any, hint: str) -> dict[str, str] | None:
+    if isinstance(item, str) and item.strip():
+        if item.startswith(("http://", "https://")):
+            return _attachment(_kind_for(item, hint), Path(urllib.parse.urlparse(item).path).name or item, url=item)
+        return _attachment(_kind_for(item, hint), item, ref=item)
+    if isinstance(item, dict):
+        url = next((item[k] for k in ("url", "download_url", "imageUrl", "uri") if isinstance(item.get(k), str)), "")
+        name = next((item[k] for k in ("name", "file_name", "filename", "title") if isinstance(item.get(k), str)), "")
+        ref = next((item[k] for k in ("fileId", "file_id", "id") if isinstance(item.get(k), str)), "")
+        if not url and not ref and not name:
+            return None
+        display = name or (Path(urllib.parse.urlparse(url).path).name if url else "") or ref
+        return _attachment(_kind_for(display, hint), display, url=url, ref="" if url else ref)
+    return None
+
+
+def _grok_from_payload(data: Any, parsed: ParsedShareUrl) -> dict[str, Any]:
+    if not isinstance(data, dict) or not isinstance(data.get("conversation"), dict) or not isinstance(data.get("responses"), list):
+        raise ShareExtractError("Grok share payload has no conversation/responses")
+    if not data["responses"]:
+        raise ShareExtractError("Grok share carried no conversation (deleted, never existed, or made private)")
+    header = data["conversation"]
+    title = header.get("title") if isinstance(header.get("title"), str) and header.get("title") else parsed.share_id
+    findings: list[dict[str, str]] = []
+    messages: list[dict[str, Any]] = []
+    for raw in data["responses"]:
+        if not isinstance(raw, dict):
+            findings.append({"code": "unmodelled_content_type", "message": f"{type(raw).__name__} response skipped"})
+            continue
+        sender = raw.get("sender")
+        role = "user" if isinstance(sender, str) and sender.lower() == "human" else "assistant" if isinstance(sender, str) and sender.lower() == "assistant" else None
+        if role is None:
+            findings.append({"code": "unrecognised_role", "message": f"sender {sender!r} preserved as skipped"})
+            continue
+        text = raw.get("message") if isinstance(raw.get("message"), str) else ""
+        # Citation cards: JSON strings keyed by id; inline grok:render markup replaced with numbered refs.
+        cards: dict[str, dict[str, Any]] = {}
+        card_list = raw.get("cardAttachmentsJson") if isinstance(raw.get("cardAttachmentsJson"), list) else []
+        for card_raw in card_list:
+            card: Any = None
+            if isinstance(card_raw, str):
+                try:
+                    card = json.loads(card_raw)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    card = None
+            elif isinstance(card_raw, dict):
+                card = card_raw
+            if isinstance(card, dict) and isinstance(card.get("id"), str):
+                cards[card["id"]] = card
+        titles: dict[str, str] = {}
+        for result in raw.get("webSearchResults") if isinstance(raw.get("webSearchResults"), list) else []:
+            if isinstance(result, dict) and isinstance(result.get("url"), str) and isinstance(result.get("title"), str):
+                titles.setdefault(result["url"], result["title"])
+        sources_raw: list[dict[str, str]] = []
+        url_number: dict[str, int] = {}
+
+        def _replace_render(match: "re.Match[str]") -> str:
+            attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', match.group(1)))
+            card = cards.get(attrs.get("card_id", ""))
+            if attrs.get("type") == "render_inline_citation" and isinstance(card, dict) and isinstance(card.get("url"), str) and card["url"]:
+                url = card["url"]
+                if url not in url_number:
+                    url_number[url] = len(url_number) + 1
+                    sources_raw.append({"label": titles.get(url) or url, "url": url})
+                return f"[[{url_number[url]}]]({url})"
+            findings.append({"code": "unmodelled_content_type", "message": f"grok:render markup preserved in text (card_id={attrs.get('card_id')!r})"})
+            return match.group(0)
+
+        text = re.sub(r"<grok:render\b([^>]*)>.*?</grok:render>", _replace_render, text, flags=re.S)
+        sources = _number_sources(sources_raw)
+        if sources:
+            text = f"{text.strip()}\n\n{_sources_markdown(sources)}" if text.strip() else _sources_markdown(sources)
+        # Steps: prose -> thinking; <xai:tool_usage_card> strings -> tools.
+        thinking_parts: list[str] = []
+        tools: list[dict[str, str]] = []
+        steps = raw.get("steps") if isinstance(raw.get("steps"), list) else []
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            for t in step.get("text") if isinstance(step.get("text"), list) else []:
+                if not isinstance(t, str) or not t.strip():
+                    continue
+                if t.lstrip().startswith("<xai:tool_usage_card"):
+                    name_match = re.search(r"<xai:tool_name>(.*?)</xai:tool_name>", t, re.S)
+                    args_match = re.search(r"<!\[CDATA\[(.*?)\]\]>", t, re.S)
+                    tools.append({"name": name_match.group(1).strip() if name_match else "tool", "input": (args_match.group(1).strip() if args_match else t.strip())[:8000], "result": ""})
+                else:
+                    thinking_parts.append(t.strip())
+            usage_results = step.get("toolUsageResults")
+            if tools and isinstance(usage_results, list) and usage_results and not tools[-1]["result"]:
+                tools[-1]["result"] = json.dumps(usage_results, ensure_ascii=False)[:8000]
+        # Declared media/files: attach what carries a URL/ref, flag the rest as withheld.
+        attachments: list[dict[str, str]] = []
+        att_seen: set[str] = set()
+        for key, hint in (("generatedImageUrls", "image"), ("imageAttachments", "image"), ("imageEditUris", "image"), ("fileAttachments", "file")):
+            declared = raw.get(key) if isinstance(raw.get(key), list) else []
+            made = 0
+            for item in declared:
+                att = _grok_attachment(item, hint)
+                if att is not None:
+                    dedupe_key = att["url"] or att["ref"]
+                    if dedupe_key not in att_seen:
+                        att_seen.add(dedupe_key)
+                        attachments.append(att)
+                        made += 1
+            if declared and not made:
+                findings.append({"code": "attachment_withheld", "message": f"{len(declared)} {key} declared, none carried"})
+        if raw.get("partial") is True:
+            findings.append({"code": "message_content_withheld", "message": "response marked partial"})
+        stream_errors = raw.get("streamErrors")
+        if isinstance(stream_errors, list) and stream_errors:
+            findings.append({"code": "message_content_withheld", "message": f"{len(stream_errors)} stream error(s) recorded"})
+        model = raw.get("model") if isinstance(raw.get("model"), str) else None
+        if text.strip() or attachments or thinking_parts or tools:
+            messages.append(_message(role, text.strip(), timestamp=_iso_time(raw.get("createTime")), msg_id=raw.get("responseId"), model=model if role == "assistant" else None, attachments=attachments, sources=sources, thinking="\n\n".join(thinking_parts), tools=tools))
+    return _conversation("grok", parsed, title, messages, {"conversation_id": header.get("conversationId") if isinstance(header.get("conversationId"), str) else None, "via": "share_links-api"}, findings=findings)
+
+
+def _extract_grok(parsed: ParsedShareUrl, client: HttpClient, save_raw: Path | None = None) -> dict[str, Any]:
+    # Share ids arrive percent-encoded; decode once, then re-quote for the API path.
+    api_url = f"https://grok.com/rest/app-chat/share_links/{urllib.parse.quote(urllib.parse.unquote(parsed.share_id), safe='')}"
+    try:
+        body = client.request(api_url, accept="application/json,*/*")
+    except ShareExtractError as exc:
+        if exc.status in {400, 404}:
+            raise ShareExtractError(f"Grok share not found (deleted, never existed, or made private): {parsed.url}") from exc
+        raise
+    _save_raw(save_raw, body)
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ShareExtractError(f"invalid JSON from Grok share API: {exc}") from exc
+    return _grok_from_payload(data, parsed)
+
+
 def extract_share(url: str, *, client: HttpClient | None = None, save_raw: Path | None = None) -> dict[str, Any]:
     parsed = _require_supported(url)
     client = client or HttpClient()
@@ -1212,6 +1349,8 @@ def extract_share(url: str, *, client: HttpClient | None = None, save_raw: Path 
             return _extract_claude(parsed, client, save_raw)
         case "gemini":
             return _extract_gemini(parsed, client, save_raw)
+        case "grok":
+            return _extract_grok(parsed, client, save_raw)
         case unreachable:
             raise AssertionError(unreachable)  # ServiceName is a closed Literal
 
@@ -1256,6 +1395,12 @@ def extract_from_file(url: str, path: Path) -> dict[str, Any]:
                     "reparse needs the saved batchexecute response body (see --save-html), not just the share page HTML"
                 ) from exc
             conv = _gemini_from_payload(payload, parsed, parsed.url, _title_from_html(text))
+        case "grok":
+            try:
+                data = json.loads(text)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ShareExtractError(f"saved Grok file is not share_links JSON: {exc}") from exc
+            conv = _grok_from_payload(data, parsed)
         case unreachable:
             raise AssertionError(unreachable)  # ServiceName is a closed Literal
     conv["retrieved_at"] = None
@@ -1264,7 +1409,7 @@ def extract_from_file(url: str, path: Path) -> dict[str, Any]:
     return conv
 
 
-_SERVICE_LABEL = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini"}
+_SERVICE_LABEL = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini", "grok": "Grok"}
 _ROLE_LABEL = {"user": "User", "assistant": "Assistant"}
 
 
@@ -1620,7 +1765,7 @@ def _main_urls(argv: list[str]) -> int:
         prog="sharechat2md",
         description="Convert public ChatGPT/Claude/Gemini share links to Markdown (visible conversation, images/audio/files preserved).",
     )
-    parser.add_argument("urls", nargs="+", help="Share URL(s): chatgpt.com/share/..., claude.ai/share/..., gemini.google.com/share/..., share.gemini.google/..., g.co/gemini/share/...")
+    parser.add_argument("urls", nargs="+", help="Share URL(s): chatgpt.com/share/..., claude.ai/share/..., gemini.google.com/share/..., share.gemini.google/..., g.co/gemini/share/..., grok.com/share/...")
     parser.add_argument("-o", "--output", help="Output file ('-' = stdout, default: auto-named from title in cwd)")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format (default: markdown)")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
