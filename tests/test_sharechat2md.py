@@ -452,5 +452,45 @@ class CitationsTests(unittest.TestCase):
         self.assertEqual([(s["label"], s["url"]) for s in sources], [("A Great Source", "https://great.example/article")])
 
 
+class ThinkingToolsTests(unittest.TestCase):
+    def test_chatgpt_thoughts_and_code_tools_preserved(self):
+        def node(role, ct, **kw):
+            content = {"content_type": ct}
+            content.update(kw.pop("content", {}))
+            return {"message": {"author": {"role": role}, "channel": kw.get("channel"), "metadata": kw.get("metadata", {}), "content": content}}
+        data = {"linear_conversation": [
+            node("user", "text", content={"parts": ["q"]}),
+            node("assistant", "thoughts", content={"thoughts": [{"summary": "plan", "content": "deep plan"}]}),
+            node("assistant", "code", content={"language": "python", "text": "plot()"}),
+            node("tool", "execution_output", content={"text": "saved chart"}),
+            node("assistant", "text", content={"parts": ["done"]}),
+        ]}
+        msgs = m._chatgpt_messages_from_linear(data)
+        asst = msgs[-1]
+        self.assertIn("deep plan", asst["thinking"])
+        self.assertEqual(asst["tools"][0]["name"], "code")
+        self.assertEqual(asst["tools"][0]["result"], "saved chart")
+        md_default = m.to_markdown({"service": "chatgpt", "share_id": "x", "source_url": "u", "title": "T", "messages": msgs})
+        self.assertNotIn("deep plan", md_default)
+        md_full = m.to_markdown({"service": "chatgpt", "share_id": "x", "source_url": "u", "title": "T", "messages": msgs}, include_thinking=True, include_tools=True)
+        self.assertIn("<summary>Thinking</summary>", md_full)
+        self.assertIn("**Tool `code`**", md_full)
+
+    def test_claude_thinking_block_and_tool_pairing(self):
+        snap = {"snapshot_name": "S", "chat_messages": [
+            {"sender": "human", "uuid": "h", "content": [{"type": "text", "text": "q"}], "attachments": [], "files": []},
+            {"sender": "assistant", "uuid": "a", "content": [
+                {"type": "thinking", "thinking": "secret reasoning"},
+                {"type": "tool_use", "id": "t1", "name": "bash_tool", "input": {"command": "ls"}},
+                {"type": "tool_result", "tool_use_id": "t1", "name": "bash_tool", "content": [{"type": "text", "text": "file.txt"}]},
+                {"type": "text", "text": "answer"},
+            ], "attachments": [], "files": []}]}
+        conv = m._extract_claude(m.detect_share_url("https://claude.ai/share/u1"), _FakeClaudeClient(snap))
+        asst = conv["messages"][1]
+        self.assertEqual(asst["thinking"], "secret reasoning")
+        self.assertEqual(asst["tools"], [{"name": "bash_tool", "input": '{"command": "ls"}', "result": "file.txt"}])
+        self.assertNotIn("secret reasoning", asst["content"])
+
+
 if __name__ == "__main__":
     unittest.main()

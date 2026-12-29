@@ -339,6 +339,8 @@ def _message(
     model: Any = None,
     attachments: list[dict[str, str]] | None = None,
     sources: list[dict[str, Any]] | None = None,
+    thinking: str = "",
+    tools: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     return {
         "role": role,
@@ -351,6 +353,10 @@ def _message(
         "attachments": attachments or [],
         # Numbered web sources: {"n": int, "label": str, "url": str, "excerpt": str}
         "sources": sources or [],
+        # Provider-shown reasoning summary (always preserved in JSON; Markdown only with --include-thinking)
+        "thinking": thinking or "",
+        # Non-rendered tool calls: {"name": str, "input": str, "result": str} (Markdown only with --include-tools)
+        "tools": tools or [],
     }
 
 
@@ -636,6 +642,8 @@ def _chatgpt_messages_from_linear(data: dict[str, Any]) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     pending_files: list[dict[str, str]] = []
     pending_refs: set[str] = set()
+    pending_thinking: list[str] = []
+    pending_tools: list[dict[str, str]] = []
     linear = data.get("linear_conversation")
     for node in linear if isinstance(linear, list) else []:
         message = _as_dict(_as_dict(node).get("message"))
@@ -646,11 +654,38 @@ def _chatgpt_messages_from_linear(data: dict[str, Any]) -> list[dict[str, Any]]:
         content = _as_dict(message.get("content"))
         content_type = content.get("content_type")
         channel = message.get("channel")
+        if content_type == "thoughts" and role == "assistant":
+            for thought in content.get("thoughts") if isinstance(content.get("thoughts"), list) else []:
+                if isinstance(thought, dict):
+                    summary = thought.get("summary") if isinstance(thought.get("summary"), str) else ""
+                    body = thought.get("content") if isinstance(thought.get("content"), str) else ""
+                    text = summary or body
+                    if summary and body and body != summary:
+                        text = f"{summary}\n\n{body}"
+                    if text.strip():
+                        pending_thinking.append(text.strip())
+            continue
+        if content_type == "reasoning_recap" and role == "assistant":
+            recap = content.get("content")
+            if isinstance(recap, str) and recap.strip():
+                pending_thinking.append(recap.strip())
+            continue
         if content_type in {"execution_output"} or (role == "assistant" and content_type == "code" and channel != "final"):
             for path in _generated_file_paths(content):
                 if path not in pending_refs:
                     pending_refs.add(path)
                     pending_files.append(_attachment(_kind_for(path), Path(path).name, ref=path))
+            if content_type == "execution_output":
+                out_text = content.get("text") if isinstance(content.get("text"), str) else ""
+                if not out_text:
+                    out_text = "\n".join(p for p in content.get("parts") or [] if isinstance(p, str)) if isinstance(content.get("parts"), list) else ""
+                if pending_tools:
+                    pending_tools[-1]["result"] = (pending_tools[-1]["result"] + "\n" + out_text).strip() if pending_tools[-1]["result"] else out_text
+                elif out_text.strip():
+                    pending_tools.append({"name": "execution_output", "input": "", "result": out_text})
+            else:
+                code_text = content.get("text") if isinstance(content.get("text"), str) else ""
+                pending_tools.append({"name": "code", "input": code_text, "result": ""})
             continue
         if role == "user" and content_type in {"text", "multimodal_text"}:
             text, attachments = _chatgpt_parts_to_md(content.get("parts"))
@@ -680,11 +715,18 @@ def _chatgpt_messages_from_linear(data: dict[str, Any]) -> list[dict[str, Any]]:
             pending_refs = set()
             if text or attachments:
                 model = metadata.get("model_slug") or metadata.get("default_model_slug") or data.get("default_model_slug")
-                messages.append(_message("assistant", text, timestamp=_iso_time(message.get("create_time")), msg_id=message.get("id"), model=model, attachments=attachments, sources=sources))
-    if pending_files and messages:
-        # Generated files with no following assistant turn still belong in the archive.
-        have = {(a.get("url") or a.get("ref")) for a in messages[-1]["attachments"]}
-        messages[-1]["attachments"] += [a for a in pending_files if (a.get("url") or a.get("ref")) not in have]
+                messages.append(_message("assistant", text, timestamp=_iso_time(message.get("create_time")), msg_id=message.get("id"), model=model, attachments=attachments, sources=sources, thinking="\n\n".join(pending_thinking), tools=list(pending_tools)))
+                pending_thinking = []
+                pending_tools = []
+    if messages:
+        # Trailing generated files / thinking / tools with no following assistant turn still belong in the archive.
+        if pending_files:
+            have = {(a.get("url") or a.get("ref")) for a in messages[-1]["attachments"]}
+            messages[-1]["attachments"] += [a for a in pending_files if (a.get("url") or a.get("ref")) not in have]
+        if pending_thinking and not messages[-1].get("thinking"):
+            messages[-1]["thinking"] = "\n\n".join(pending_thinking)
+        if pending_tools:
+            messages[-1]["tools"] = list(messages[-1].get("tools") or []) + pending_tools
     return messages
 
 
@@ -792,6 +834,9 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
         chunks: list[str] = []
         attachments: list[dict[str, str]] = []
         msg_sources_raw: list[dict[str, str]] = []
+        thinking_chunks: list[str] = []
+        msg_tools: list[dict[str, str]] = []
+        tool_by_id: dict[str, dict[str, str]] = {}
         raw_content = raw.get("content")
         if isinstance(raw_content, str):
             parts_list: list[Any] = [{"type": "text", "text": raw_content}] if raw_content.strip() else []
@@ -822,10 +867,18 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
                     extracted = str(part.get("extracted_content") or part.get("text") or "")
                     if extracted and att["kind"] == "file":
                         chunks.append(extracted.strip())
+            elif btype in {"thinking", "redacted_thinking"}:
+                think_val = part.get("thinking") or part.get("text") or ""
+                if isinstance(think_val, str) and think_val.strip():
+                    thinking_chunks.append(think_val.strip())
             elif role == "assistant" and btype == "tool_use":
-                # Only output-producing tools are visible content: artifacts and created files.
+                # Artifacts/created files render in content; other tools are preserved in JSON tools[].
                 inp = part.get("input") if isinstance(part.get("input"), dict) else {}
                 if not any(k in inp for k in ("widget_code", "file_text", "code", "path")):
+                    entry = {"name": str(part.get("name") or "tool"), "input": json.dumps(inp, ensure_ascii=False)[:8000] if inp else "", "result": ""}
+                    msg_tools.append(entry)
+                    if isinstance(part.get("id"), str):
+                        tool_by_id[part["id"]] = entry
                     continue
                 title = str(inp.get("title") or inp.get("path") or part.get("name") or "artifact")
                 code = str(inp.get("widget_code") or inp.get("file_text") or inp.get("code") or "").strip()
@@ -851,6 +904,10 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
                                 entry["excerpt"] = item["text"]
                             msg_sources_raw.append(entry)
                     continue
+                paired = tool_by_id.get(part.get("tool_use_id") or "")
+                if paired is not None:
+                    result_text = "\n".join(str(it["text"]) for it in result_items if isinstance(it, dict) and isinstance(it.get("text"), str))
+                    paired["result"] = result_text[:8000]
                 for item in result_items:
                     if isinstance(item, dict) and item.get("type") == "local_resource":
                         name = str(item.get("name") or Path(str(item.get("file_path") or "")).name)
@@ -886,7 +943,7 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
         if sources:
             text = f"{text}\n\n{_sources_markdown(sources)}" if text else _sources_markdown(sources)
         if text or attachments:
-            messages.append(_message(role, text, timestamp=_iso_time(raw.get("created_at")), msg_id=raw.get("uuid"), model=raw.get("model") if role == "assistant" else None, attachments=attachments, sources=sources))
+            messages.append(_message(role, text, timestamp=_iso_time(raw.get("created_at")), msg_id=raw.get("uuid"), model=raw.get("model") if role == "assistant" else None, attachments=attachments, sources=sources, thinking="\n\n".join(thinking_chunks), tools=msg_tools))
     return _conversation("claude", parsed, str(data.get("snapshot_name") or parsed.share_id), messages, {"conversation_uuid": data.get("conversation_uuid"), "raw_api_url": api_url}, findings=findings)
 
 
@@ -1059,8 +1116,16 @@ def _extract_gemini(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
         sources = _gemini_sources_from_answer(turn[3]) if len(turn) > 3 else []
         if sources:
             answer_text = f"{answer_text}\n\n{_sources_markdown(sources)}" if answer_text else _sources_markdown(sources)
+        thinking_text = ""
+        if len(turn) > 3 and isinstance(turn[3], list) and turn[3] and isinstance(turn[3][0], list) and turn[3][0] and isinstance(turn[3][0][0], list) and len(turn[3][0][0]) > 11:
+            cand11 = turn[3][0][0][11]
+            if isinstance(cand11, str):
+                thinking_text = cand11.strip()
+            elif isinstance(cand11, list):
+                bits = [x for x in cand11 if isinstance(x, str) and x.strip()]
+                thinking_text = "\n\n".join(bits).strip()
         if answer_text or leftovers:
-            messages.append(_message("assistant", answer_text, timestamp=timestamp, msg_id=response_id, attachments=leftovers, sources=sources))
+            messages.append(_message("assistant", answer_text, timestamp=timestamp, msg_id=response_id, attachments=leftovers, sources=sources, thinking=thinking_text))
     title = str(title).strip()
     if not title or len(title) > 120 or title.startswith("{"):
         # Share-page titles for image chats are the raw prompt JSON; derive a short title instead.
@@ -1248,7 +1313,13 @@ def _render_attachment(att: dict[str, str], mapping: dict[str, str]) -> str:
     return f"📎 `{name}`" + (f" (asset `{ref}`)" if ref else "")
 
 
-def to_markdown(conversation: dict[str, Any], *, asset_map: dict[str, str] | None = None) -> str:
+def to_markdown(
+    conversation: dict[str, Any],
+    *,
+    asset_map: dict[str, str] | None = None,
+    include_thinking: bool = False,
+    include_tools: bool = False,
+) -> str:
     asset_map = asset_map or {}
     title = str(conversation.get("title") or conversation["share_id"]).replace("\n", " ").strip()
     lines = [
@@ -1265,6 +1336,19 @@ def to_markdown(conversation: dict[str, Any], *, asset_map: dict[str, str] | Non
         meta = " · ".join(str(x) for x in (message.get("timestamp"), message.get("model")) if x)
         if meta:
             lines.extend(["", f"_{meta}_"])
+        if include_thinking and isinstance(message.get("thinking"), str) and message["thinking"].strip():
+            lines.extend(["", "<details><summary>Thinking</summary>", "", message["thinking"].strip(), "", "</details>"])
+        if include_tools:
+            for tool in message.get("tools") or []:
+                if not isinstance(tool, dict):
+                    continue
+                lines.extend(["", f"**Tool `{tool.get('name') or 'tool'}`**"])
+                tool_input = str(tool.get("input") or "").strip()
+                if tool_input:
+                    lines.extend(["", _fence(tool_input, "json" if tool_input[:1] in "{[" else "")])
+                tool_result = str(tool.get("result") or "").strip()
+                if tool_result:
+                    lines.extend(["", "Result:", "", _fence(tool_result)])
         content = str(message.get("content") or "").strip()
         if content and asset_map:
             content = re.sub(r"\]\((https?://[^)\s]+)\)", lambda mo: f"]({asset_map[mo.group(1)]})" if mo.group(1) in asset_map else mo.group(0), content)
@@ -1314,6 +1398,8 @@ def _write_one(
     pretty: bool,
     download_assets: bool,
     client: HttpClient,
+    include_thinking: bool = False,
+    include_tools: bool = False,
 ) -> Path | None:
     conversation = extract_share(url, client=client)
     suffix = ".json" if fmt == "json" else ".md"
@@ -1336,7 +1422,7 @@ def _write_one(
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
             conversation.setdefault("findings", []).append({"code": "asset_download_failed", "message": warning})
-    text = to_json_text(conversation, pretty=pretty) if fmt == "json" else to_markdown(conversation, asset_map=asset_map)
+    text = to_json_text(conversation, pretty=pretty) if fmt == "json" else to_markdown(conversation, asset_map=asset_map, include_thinking=include_thinking, include_tools=include_tools)
     if out_path is None:
         try:
             sys.stdout.reconfigure(errors="replace")
@@ -1384,6 +1470,11 @@ def verify_conversation(data: Any) -> list[str]:
         srcs = msg.get("sources", [])
         if not isinstance(srcs, list) or any(not isinstance(s, dict) or not {"n", "label", "url"} <= set(s) for s in srcs):
             problems.append(f"messages[{i}].sources malformed")
+        if not isinstance(msg.get("thinking", ""), str):
+            problems.append(f"messages[{i}].thinking must be a string")
+        tools = msg.get("tools", [])
+        if not isinstance(tools, list) or any(not isinstance(t, dict) or not {"name", "input", "result"} <= set(t) for t in tools):
+            problems.append(f"messages[{i}].tools malformed")
     findings = data.get("findings", [])
     if not isinstance(findings, list) or any(not isinstance(f, dict) or "code" not in f or "message" not in f for f in findings):
         problems.append("findings malformed")
@@ -1425,6 +1516,8 @@ def _main_urls(argv: list[str]) -> int:
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
     parser.add_argument("--download-assets", action="store_true", help="Download http(s) image/audio/file attachments into <name>_assets/ and link locally (data: attachments are always saved when writing a file)")
     parser.add_argument("--timeout", type=float, default=40.0, help="Per-request timeout in seconds (default: 40)")
+    parser.add_argument("--include-thinking", action="store_true", help="Render provider reasoning summaries in Markdown 'Thinking' sections (always preserved in JSON)")
+    parser.add_argument("--include-tools", action="store_true", help="Render non-artifact tool calls/results in Markdown (always preserved in JSON)")
     args = parser.parse_args(argv)
     if args.output == "":
         parser.error("-o/--output must not be empty (use -o - for stdout)")
@@ -1436,7 +1529,7 @@ def _main_urls(argv: list[str]) -> int:
     failures = 0
     for url in args.urls:
         try:
-            written = _write_one(url, output=args.output, fmt=args.format, pretty=args.pretty, download_assets=args.download_assets, client=client)
+            written = _write_one(url, output=args.output, fmt=args.format, pretty=args.pretty, download_assets=args.download_assets, client=client, include_thinking=args.include_thinking, include_tools=args.include_tools)
             if written is not None:
                 print(f"wrote {written}", file=sys.stderr)
         except (ShareExtractError, OSError, UnicodeError) as exc:
