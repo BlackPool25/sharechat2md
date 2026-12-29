@@ -740,5 +740,36 @@ class ExtrasBTests(unittest.TestCase):
             self.assertTrue(out.with_suffix(".html").exists())
 
 
+class CaptureTests(unittest.TestCase):
+    def test_bookmarklet_targets_all_providers(self):
+        js = m._bookmarklet_js(54321)
+        self.assertIn("54321", js)
+        for needle in ("/api/chat_snapshots/", "/backend-api/share/", "/rest/app-chat/share_links/", "ujx1Bf", "127.0.0.1"):
+            self.assertIn(needle, js)
+
+    def test_capture_server_roundtrip(self):
+        import threading, urllib.request
+        server = m._make_capture_server(0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            payload = json.dumps({"url": "https://chatgpt.com/share/abc", "kind": "chatgpt-json", "text": "{}"})
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/", data=payload.encode(), headers={"Content-Type": "text/plain"}, method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+            self.assertEqual(server.captured["url"], "https://chatgpt.com/share/abc")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_extract_from_text_capture_label(self):
+        parsed = m.detect_share_url("https://chatgpt.com/share/abc")
+        conv = m._extract_from_text(parsed, json.dumps(chatgpt_backend_fixture()), "browser capture")
+        self.assertEqual(conv["title"], "Chart Q")
+        self.assertIn("browser capture", conv["findings"][0]["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

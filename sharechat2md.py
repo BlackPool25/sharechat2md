@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import html
+import http.server
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -1407,6 +1408,10 @@ def extract_from_file(url: str, path: Path) -> dict[str, Any]:
     """
     parsed = _require_supported(url)
     text = _read_saved_file(path)
+    return _extract_from_text(parsed, text, f"saved file {path}")
+
+
+def _extract_from_text(parsed: ParsedShareUrl, text: str, label: str) -> dict[str, Any]:
     conv: dict[str, Any]
     match parsed.service:
         case "chatgpt":
@@ -1447,7 +1452,7 @@ def extract_from_file(url: str, path: Path) -> dict[str, Any]:
             raise AssertionError(unreachable)  # ServiceName is a closed Literal
     conv["retrieved_at"] = None
     conv.setdefault("metadata", {})["via"] = "file"
-    conv["findings"] = [{"code": "offline_reparse", "message": f"parsed from saved file {path}"}] + list(conv.get("findings") or [])
+    conv["findings"] = [{"code": "offline_reparse", "message": f"parsed from {label}"}] + list(conv.get("findings") or [])
     return conv
 
 
@@ -1852,6 +1857,34 @@ def _write_one(
         conversation = extract_from_file(url, Path(from_file).expanduser())
     else:
         conversation = extract_share(url, client=client, save_raw=Path(save_html).expanduser() if save_html else None)
+    return _write_conversation(
+        conversation, output=output, fmt=fmt, pretty=pretty, download_assets=download_assets, client=client,
+        include_thinking=include_thinking, include_tools=include_tools, frontmatter=frontmatter,
+        output_dir=output_dir, title_override=title_override, extract_code=extract_code, code_dir=code_dir,
+        embed_assets=embed_assets, redact_secrets=redact_secrets, html_twin=html_twin, pdf_twin=pdf_twin,
+    )
+
+
+def _write_conversation(
+    conversation: dict[str, Any],
+    *,
+    output: str | None,
+    fmt: str,
+    pretty: bool,
+    download_assets: bool,
+    client: HttpClient,
+    include_thinking: bool = False,
+    include_tools: bool = False,
+    frontmatter: bool = False,
+    output_dir: str | None = None,
+    title_override: str | None = None,
+    extract_code: bool = False,
+    code_dir: str | None = None,
+    embed_assets: bool = False,
+    redact_secrets: bool = False,
+    html_twin: bool = False,
+    pdf_twin: bool = False,
+) -> Path | None:
     if title_override:
         conversation.setdefault("metadata", {})["original_title"] = conversation.get("title")
         conversation["title"] = title_override
@@ -1993,6 +2026,131 @@ def _verify_main(args: list[str]) -> int:
     return 1 if failures else 0
 
 
+_BOOKMARKLET_TEMPLATE = r"""javascript:(async()=>{const P=__PORT__;const u=location.href;let kind='html',text=document.documentElement.outerHTML;try{const h=location.hostname;const id=(u.split('/share/')[1]||'').split(/[?#]/)[0];
+if(h.includes('claude')){kind='claude-json';text=await(await fetch('/api/chat_snapshots/'+id+'?rendering_mode=messages&render_all_tools=true',{credentials:'include'})).text();}
+else if(h.includes('chatgpt')){kind='chatgpt-json';text=await(await fetch('/backend-api/share/'+id,{credentials:'include'})).text();}
+else if(h.includes('grok')){kind='grok-json';text=await(await fetch('/rest/app-chat/share_links/'+encodeURIComponent(decodeURIComponent(id)),{credentials:'include'})).text();}
+else if(h.includes('gemini')){const html=document.documentElement.outerHTML;const bl=(html.match(/"cfb2h"\s*:\s*"([^"]+)"/)||[])[1];const fs=(html.match(/"FdrFJe"\s*:\s*"([^"]+)"/)||[])[1];const q=new URLSearchParams({rpcids:'ujx1Bf','source-path':'/share/'+id,bl:bl,'f.sid':fs,hl:'en-US',_reqid:'325091',rt:'c'});const body='f.req='+encodeURIComponent(JSON.stringify([[['ujx1Bf',JSON.stringify([null,id,[4]]),null,'generic']]]]));const r=await fetch('https://gemini.google.com/_/BardChatUi/data/batchexecute?'+q,{method:'POST',credentials:'include',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','X-Same-Domain':'1'},body});kind='gemini-batchexecute';text=await r.text();}
+}catch(e){}
+await fetch('http://127.0.0.1:'+P+'/',{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({url:u,kind:kind,text:text})});
+alert('sharechat2md: sent to capture');})()"""
+
+
+def _bookmarklet_js(port: int) -> str:
+    return _BOOKMARKLET_TEMPLATE.replace("__PORT__", str(port))
+
+
+class _CaptureHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "sharechat2md-capture/1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # keep the terminal clean
+        pass
+
+    def _cors(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        if self.path not in {"/", "/capture"}:
+            self.send_response(404)
+            self.end_headers()
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length < 0 or length > 32 * 1024 * 1024:
+            self.send_response(413)
+            self.end_headers()
+            return
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            payload = None
+        if not isinstance(payload, dict) or not isinstance(payload.get("url"), str) or not isinstance(payload.get("text"), str):
+            self.send_response(400)
+            self._cors()
+            self.end_headers()
+            return
+        self.server.captured = payload  # type: ignore[attr-defined]
+        self.send_response(200)
+        self._cors()
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+
+def _make_capture_server(port: int) -> http.server.ThreadingHTTPServer:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), _CaptureHandler)
+    server.captured = None  # type: ignore[attr-defined]
+    server.daemon_threads = True
+    return server
+
+
+def _capture_main(args: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="sharechat2md capture", description="Wait for the bookmarklet to send one share conversation from your browser session (for bot-walled links).")
+    parser.add_argument("-o", "--output", help="Output file ('-' = stdout, default: auto-named from title in cwd)")
+    parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    parser.add_argument("--pretty", action="store_true")
+    parser.add_argument("--download-assets", action="store_true")
+    parser.add_argument("--embed-assets", action="store_true")
+    parser.add_argument("--include-thinking", action="store_true")
+    parser.add_argument("--include-tools", action="store_true")
+    parser.add_argument("--frontmatter", action="store_true")
+    parser.add_argument("--extract-code", action="store_true")
+    parser.add_argument("--code-dir")
+    parser.add_argument("--redact-secrets", action="store_true")
+    parser.add_argument("--html", action="store_true")
+    parser.add_argument("--pdf", action="store_true")
+    parser.add_argument("--port", type=int, default=0, help="Localhost port (default: ephemeral)")
+    parser.add_argument("--wait", type=float, default=300.0, help="Seconds to wait for the bookmarklet (default: 300)")
+    parsed_args = parser.parse_args(args)
+    server = _make_capture_server(parsed_args.port)
+    port = server.server_address[1]
+    print(f"sharechat2md capture listening on http://127.0.0.1:{port}/")
+    print("1) Create a bookmark whose URL is the javascript: line below (copy it whole).")
+    print(_bookmarklet_js(port))
+    print("2) Open a public ChatGPT/Claude/Gemini/Grok share link in your browser (log in if prompted), click the bookmarklet, and wait for the alert.")
+    print(f"Waiting up to {parsed_args.wait:g}s for one capture…")
+    deadline = time.monotonic() + parsed_args.wait
+    try:
+        server.timeout = 1.0
+        while getattr(server, "captured", None) is None and time.monotonic() < deadline:
+            server.handle_request()
+    finally:
+        server.server_close()
+    captured = getattr(server, "captured", None)
+    if not captured:
+        print("error: no capture received before timeout", file=sys.stderr)
+        return 1
+    try:
+        parsed_url = _require_supported(str(captured["url"]))
+        conversation = _extract_from_text(parsed_url, str(captured["text"]), "browser capture")
+    except ShareExtractError as exc:
+        print(f"error: {captured['url']}: {exc}", file=sys.stderr)
+        return 1
+    written = _write_conversation(
+        conversation, output=parsed_args.output, fmt=parsed_args.format, pretty=parsed_args.pretty,
+        download_assets=parsed_args.download_assets, client=HttpClient(),
+        include_thinking=parsed_args.include_thinking, include_tools=parsed_args.include_tools,
+        frontmatter=parsed_args.frontmatter, extract_code=parsed_args.extract_code or parsed_args.code_dir is not None,
+        code_dir=parsed_args.code_dir, embed_assets=parsed_args.embed_assets,
+        redact_secrets=parsed_args.redact_secrets, html_twin=parsed_args.html, pdf_twin=parsed_args.pdf,
+    )
+    if written is not None:
+        print(f"wrote {written}", file=sys.stderr)
+    return 0
+
+
 def _inspect_main(args: list[str]) -> int:
     if not args:
         print("usage: sharechat2md inspect <url> [<url> ...]", file=sys.stderr)
@@ -2084,6 +2242,8 @@ def main(argv: list[str] | None = None) -> int:
         return _verify_main(args[1:])
     if args and args[0] == "inspect":
         return _inspect_main(args[1:])
+    if args and args[0] == "capture":
+        return _capture_main(args[1:])
     return _main_urls(args)
 
 
