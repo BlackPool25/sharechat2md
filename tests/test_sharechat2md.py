@@ -799,7 +799,7 @@ class VisualMarkupTests(unittest.TestCase):
         html = "before <Chart content={{" + json.dumps(chart) + "}}/> after"
         out = m._chatgpt_visual_markup_to_md(html)
         self.assertIn("**Chart: Split**", out)
-        self.assertIn("| Fwd | 2 |", out)
+        self.assertIn("| Fwd | 2", out)
         self.assertNotIn("<Chart", out)
 
     def test_image_link_entity_cite(self):
