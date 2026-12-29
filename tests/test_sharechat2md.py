@@ -168,5 +168,100 @@ class OutputTests(unittest.TestCase):
         self.assertIsInstance(m._parse_batchexecute_response(raw, "ujx1Bf"), list)
 
 
+class RobustnessTests(unittest.TestCase):
+    def test_malformed_chatgpt_payloads_do_not_crash(self):
+        self.assertEqual(m._chatgpt_messages_from_linear({"linear_conversation": ["badnode", {"message": "str"}]}), [])
+        self.assertEqual(m._chatgpt_linear_from_mapping({"mapping": {"a": "str"}, "current_node": ["x"]}), [])
+        self.assertEqual(m._chatgpt_linear_from_mapping({"mapping": ["notdict"], "current_node": "a"}), [])
+
+    def test_iso_time_overflow_and_bool(self):
+        self.assertIsNone(m._iso_time(1e20))
+        self.assertIsNone(m._iso_time(float("inf")))
+        self.assertIsNone(m._iso_time(True))
+
+    def test_parts_string_and_text_plus_pointer(self):
+        text, atts = m._chatgpt_parts_to_md("plain string content")
+        self.assertEqual(text, "plain string content")
+        text, atts = m._chatgpt_parts_to_md([{"text": "caption", "asset_pointer": "file-service://f1", "content_type": "image"}])
+        self.assertIn("caption", text)
+        self.assertEqual([(a["kind"], a["ref"]) for a in atts], [("image", "file-service://f1")])
+
+    def test_safe_urls_string_not_char_iterated(self):
+        out = m._replace_chatgpt_references("see X here", [{"matched_text": "X", "name": "lbl", "safe_urls": "https://example.com"}])
+        self.assertNotIn("](h)", out)
+        self.assertIn("lbl", out)
+
+    def test_pending_generated_files_flushed_at_tail(self):
+        data = {"linear_conversation": [
+            {"message": {"author": {"role": "user"}, "content": {"content_type": "text", "parts": ["q"]}, "metadata": {}}},
+            {"message": {"author": {"role": "assistant"}, "channel": None, "content": {"content_type": "code", "language": "python", "text": "savefig('/mnt/data/tail.png')"}, "metadata": {}}},
+        ]}
+        msgs = m._chatgpt_messages_from_linear(data)
+        self.assertEqual(msgs[-1]["attachments"][0]["name"], "tail.png")
+
+    def test_claude_string_content_and_file_id_only_attachment(self):
+        snap = {"snapshot_name": "S", "chat_messages": [
+            {"sender": "human", "uuid": "h", "content": "plain question", "attachments": [{"file_id": "file-9"}], "files": []}]}
+        conv = m._extract_claude(m.detect_share_url("https://claude.ai/share/u1"), _FakeClaudeClient(snap))
+        self.assertEqual(conv["messages"][0]["content"], "plain question")
+        self.assertEqual(conv["messages"][0]["attachments"][0]["ref"], "file-9")
+
+    def test_gemini_short_turn_kept_and_batch_guard(self):
+        payload = [["wrb.fr", "ujx1Bf", 42, None], ["wrb.fr", "ujx1Bf", json.dumps([[None, []]]), None]]
+        raw = ")]}'\n" + json.dumps(payload)
+        self.assertEqual(m._parse_batchexecute_response(raw, "ujx1Bf"), [[None, []]])
+
+    def test_slug_reserved_and_fallback_sanitized(self):
+        self.assertNotEqual(m.slugify("CON"), "con")
+        self.assertEqual(m.slugify("", "../../evil"), "evil")
+
+    def test_unique_path_broken_symlink_taken(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "chat.md").symlink_to(p / "missing-target.md")
+            self.assertEqual(m.unique_path(p, "chat", ".md").name, "chat-2.md")
+
+    def test_safe_asset_name_truncates_bytes(self):
+        name = m._safe_asset_name(1, "畫" * 100 + ".png", "file")
+        self.assertLessEqual(len(name.encode("utf-8")), 200)
+        self.assertTrue(name.endswith(".png"))
+
+    def test_atomic_write_exclusive_refuses_symlink_and_sanitizes(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            victim = p / "victim.txt"
+            victim.write_text("keep")
+            link = p / "out.md"
+            link.symlink_to(victim)
+            with self.assertRaises(m.ShareExtractError):
+                m._atomic_write(link, "evil", exclusive=True)
+            self.assertEqual(victim.read_text(), "keep")
+            target = p / "ok.md"
+            m._atomic_write(target, "bad \ud800 char")
+            self.assertIn("�", target.read_text(encoding="utf-8"))
+
+    def test_fence_longest_run(self):
+        fenced = m._fence("a ```` b", "text")
+        self.assertTrue(fenced.startswith("`````text"))
+
+    def test_data_uri_mime_ext_wins_and_non_base64_skipped(self):
+        conv = {"messages": [{"attachments": [
+            {"kind": "image", "name": "evil.exe", "url": "data:image/png;base64," + base64.b64encode(b"PNG").decode(), "ref": ""},
+            {"kind": "image", "name": "raw.png", "url": "data:image/png,%89PNG", "ref": ""},
+        ]}]}
+        with tempfile.TemporaryDirectory() as td:
+            mapping, warnings = m.prepare_assets(conv, client=m.HttpClient(), md_path=Path(td) / "c.md", download=False)
+            self.assertEqual(len(mapping), 1)
+            self.assertTrue(list(mapping.values())[0].endswith(".png"))
+            self.assertEqual(len(warnings), 1)
+
+    def test_detect_port_and_scheme_relative(self):
+        parsed = m.detect_share_url("https://chatgpt.com:443/share/abc")
+        self.assertIsNotNone(parsed)
+        parsed2 = m.detect_share_url("//claude.ai/share/abc")
+        self.assertIsNotNone(parsed2)
+        self.assertTrue(parsed2.url.startswith("https://"))
+
+
 if __name__ == "__main__":
     unittest.main()
