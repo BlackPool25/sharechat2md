@@ -338,6 +338,7 @@ def _message(
     msg_id: Any = None,
     model: Any = None,
     attachments: list[dict[str, str]] | None = None,
+    sources: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "role": role,
@@ -348,7 +349,41 @@ def _message(
         # Each: {"kind": image|audio|video|file, "name": str, "url": str, "ref": str}
         # url = http(s)/data: link when the payload has one; ref = provider asset id/path otherwise.
         "attachments": attachments or [],
+        # Numbered web sources: {"n": int, "label": str, "url": str, "excerpt": str}
+        "sources": sources or [],
     }
+
+
+def _number_sources(raw_sources: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """Dedupe by URL, assign 1-based numbers in first-seen order."""
+    out: list[dict[str, Any]] = []
+    seen: dict[str, int] = {}
+    for src in raw_sources:
+        url = src.get("url") or ""
+        if not url or url in seen:
+            continue
+        seen[url] = len(out) + 1
+        entry: dict[str, Any] = {"n": seen[url], "label": src.get("label") or url, "url": url}
+        if src.get("excerpt"):
+            entry["excerpt"] = src["excerpt"]
+        out.append(entry)
+    return out
+
+
+def _sources_markdown(sources: list[dict[str, Any]]) -> str:
+    if not sources:
+        return ""
+    lines = ["**Sources:**", ""]
+    for src in sources:
+        line = f"{src['n']}. [{src['label']}]({src['url']})"
+        excerpt = src.get("excerpt")
+        if excerpt:
+            excerpt = excerpt.strip()
+            if len(excerpt) > 150:
+                excerpt = excerpt[:150].rstrip() + "…"
+            line += f" — {excerpt}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 SCHEMA_VERSION = 1
@@ -542,33 +577,52 @@ def _generated_file_paths(content: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(p.rstrip(".,") for p in paths))
 
 
-def _replace_chatgpt_references(text: str, references: Any) -> str:
+def _apply_chatgpt_references(text: str, references: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Replace matched spans with [[n]](url) and return deduped numbered sources."""
     result = text or ""
+    raw_sources: list[dict[str, str]] = []
     if isinstance(references, list):
         replacements: list[tuple[str, str]] = []
+        url_number: dict[str, int] = {}
         for ref in references:
             if not isinstance(ref, dict) or ref.get("type") == "sources_footnote":
                 continue
             matched = ref.get("matched_text")
-            if not isinstance(matched, str) or not matched.strip():
+            if not isinstance(matched, str) or not matched.strip() or matched not in result:
                 continue
-            label = ref.get("name") or ref.get("alt") or "source"
+            label = str(ref.get("name") or ref.get("alt") or "source")
+            label_match = re.match(r"^\(\[(.*)\]\(.*\)\)$", label.strip(), re.S) or re.match(r"^\[(.*)\]\(.*\)$", label.strip(), re.S)
+            if label_match:
+                label = label_match.group(1).strip() or label
             urls: list[str] = []
-            for item in ref.get("items") or []:
-                if isinstance(item, dict) and item.get("url"):
-                    urls.append(item["url"])
+            items = ref.get("items")
+            if isinstance(items, (list, tuple)):
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"]:
+                        urls.append(item["url"])
             safe_urls = ref.get("safe_urls")
             if isinstance(safe_urls, (list, tuple)):
                 urls.extend(url for url in safe_urls if isinstance(url, str))
-            markdown = f"[{label}]({urls[0]})" if urls else str(label)
+            if urls:
+                url = urls[0]
+                if url not in url_number:
+                    url_number[url] = len(url_number) + 1
+                    raw_sources.append({"label": label, "url": url})
+                markdown = f"[[{url_number[url]}]]({url})"
+            else:
+                markdown = label
             replacements.append((matched, markdown))
         for matched, markdown in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
             result = result.replace(matched, markdown)
-    if "" not in result:
-        return result
-    result = re.sub(r"filecite([^]+)", r"[file citation: \1]", result)
-    result = re.sub(r"cite([^]+)", r"[citation: \1]", result)
-    return result
+    sources = _number_sources(raw_sources)
+    if "" in result:
+        result = re.sub(r"filecite([^]+)", r"[file citation: \1]", result)
+        result = re.sub(r"cite([^]+)", r"[citation: \1]", result)
+    return result, sources
+
+
+def _replace_chatgpt_references(text: str, references: Any) -> str:
+    return _apply_chatgpt_references(text, references)[0]
 
 
 def _chatgpt_messages_from_linear(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -616,14 +670,17 @@ def _chatgpt_messages_from_linear(data: dict[str, Any]) -> list[dict[str, Any]]:
                 messages.append(_message("user", text, timestamp=_iso_time(message.get("create_time")), msg_id=message.get("id"), attachments=attachments))
         elif role == "assistant" and channel in {None, "final"} and content_type in {"text", "multimodal_text", "code"}:
             text, attachments = _chatgpt_parts_to_md(content.get("parts")) if content_type != "code" else (_chatgpt_content_to_text(content), [])
-            text = _replace_chatgpt_references(text, metadata.get("content_references")).strip()
+            text, sources = _apply_chatgpt_references(text, metadata.get("content_references"))
+            text = text.strip()
+            if sources:
+                text = f"{text}\n\n{_sources_markdown(sources)}" if text else _sources_markdown(sources)
             seen_refs = {(a.get("url") or a.get("ref")) for a in attachments}
             attachments = attachments + [a for a in pending_files if (a.get("url") or a.get("ref")) not in seen_refs]
             pending_files = []
             pending_refs = set()
             if text or attachments:
                 model = metadata.get("model_slug") or metadata.get("default_model_slug") or data.get("default_model_slug")
-                messages.append(_message("assistant", text, timestamp=_iso_time(message.get("create_time")), msg_id=message.get("id"), model=model, attachments=attachments))
+                messages.append(_message("assistant", text, timestamp=_iso_time(message.get("create_time")), msg_id=message.get("id"), model=model, attachments=attachments, sources=sources))
     if pending_files and messages:
         # Generated files with no following assistant turn still belong in the archive.
         have = {(a.get("url") or a.get("ref")) for a in messages[-1]["attachments"]}
@@ -734,6 +791,7 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
             continue
         chunks: list[str] = []
         attachments: list[dict[str, str]] = []
+        msg_sources_raw: list[dict[str, str]] = []
         raw_content = raw.get("content")
         if isinstance(raw_content, str):
             parts_list: list[Any] = [{"type": "text", "text": raw_content}] if raw_content.strip() else []
@@ -752,6 +810,11 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
                 chunk = _strip_think_blocks(text_val if isinstance(text_val, str) else "")
                 if chunk:
                     chunks.append(chunk)
+                citations = part.get("citations")
+                if isinstance(citations, list):
+                    for cit in citations:
+                        if isinstance(cit, dict) and isinstance(cit.get("url"), str) and cit["url"]:
+                            msg_sources_raw.append({"label": str(cit.get("title") or cit.get("url")), "url": cit["url"]})
             elif btype in {"image", "audio", "document", "file"}:
                 att = _claude_media_attachment(part)
                 if att:
@@ -780,6 +843,14 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
                 chunks.append(f"### {title}\n\n{_fence(code, lang)}")
             elif role == "assistant" and btype == "tool_result":
                 result_items = part.get("content") if isinstance(part.get("content"), list) else []
+                if part.get("name") == "web_search":
+                    for item in result_items:
+                        if isinstance(item, dict) and item.get("type") == "knowledge" and isinstance(item.get("url"), str) and item["url"]:
+                            entry = {"label": str(item.get("title") or item["url"]), "url": item["url"]}
+                            if isinstance(item.get("text"), str):
+                                entry["excerpt"] = item["text"]
+                            msg_sources_raw.append(entry)
+                    continue
                 for item in result_items:
                     if isinstance(item, dict) and item.get("type") == "local_resource":
                         name = str(item.get("name") or Path(str(item.get("file_path") or "")).name)
@@ -810,9 +881,12 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
                 ref = "" if url else str(f.get("file_id") or f.get("id") or "")
                 if name or ref:
                     attachments.append(_attachment(_kind_for(name), name or ref, url=url, ref=ref))
+        sources = _number_sources(msg_sources_raw)
         text = "\n\n".join(chunks).strip()
+        if sources:
+            text = f"{text}\n\n{_sources_markdown(sources)}" if text else _sources_markdown(sources)
         if text or attachments:
-            messages.append(_message(role, text, timestamp=_iso_time(raw.get("created_at")), msg_id=raw.get("uuid"), model=raw.get("model") if role == "assistant" else None, attachments=attachments))
+            messages.append(_message(role, text, timestamp=_iso_time(raw.get("created_at")), msg_id=raw.get("uuid"), model=raw.get("model") if role == "assistant" else None, attachments=attachments, sources=sources))
     return _conversation("claude", parsed, str(data.get("snapshot_name") or parsed.share_id), messages, {"conversation_uuid": data.get("conversation_uuid"), "raw_api_url": api_url}, findings=findings)
 
 
@@ -893,6 +967,45 @@ def _collect_media_urls(node: Any, out: list[tuple[str, str]], seen: set[str], d
             _collect_media_urls(value, out, seen, depth + 1)
 
 
+def _gemini_sources_from_answer(answer_block: Any) -> list[dict[str, Any]]:
+    """Collect (title, url) source pairs from candidate fields beyond the text.
+
+    Gemini buries search/citation URLs deep in the candidate JSPB (indices >= 2,
+    alongside the media block at index 12). Walk those subtrees for http(s)
+    strings with a plausible title sibling; googleusercontent media is excluded
+    (handled as images/attachments).
+    """
+    if not isinstance(answer_block, list) or not answer_block or not isinstance(answer_block[0], list) or not answer_block[0]:
+        return []
+    candidate = answer_block[0][0] if isinstance(answer_block[0][0], list) else None
+    if not isinstance(candidate, list) or len(candidate) <= 2:
+        return []
+    raw: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def walk(node: Any, depth: int = 0) -> None:
+        if depth > 16:
+            return
+        if isinstance(node, list):
+            for i, item in enumerate(node):
+                if isinstance(item, str) and item.startswith(("https://", "http://")) and "googleusercontent.com" not in item and item not in seen:
+                    seen.add(item)
+                    label = ""
+                    for j in range(i - 1, -1, -1):
+                        prev = node[j]
+                        if isinstance(prev, str) and len(prev) >= 8 and not prev.startswith("http"):
+                            label = prev
+                            break
+                    raw.append({"label": label or urllib.parse.urlparse(item).hostname or item, "url": item})
+                walk(item, depth + 1)
+        elif isinstance(node, dict):
+            for value in node.values():
+                walk(value, depth + 1)
+
+    walk(candidate[2:])
+    return _number_sources(raw)
+
+
 def _extract_gemini(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any]:
     source_url = parsed.url
     if parsed.needs_resolve:
@@ -943,8 +1056,11 @@ def _extract_gemini(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
                 answer_text = answer_text.replace(placeholder, f"![{name}]({url})")
                 used.add(url)
         leftovers = [_attachment(_kind_for(name), name, url=url) for name, url in pairs if url not in used]
+        sources = _gemini_sources_from_answer(turn[3]) if len(turn) > 3 else []
+        if sources:
+            answer_text = f"{answer_text}\n\n{_sources_markdown(sources)}" if answer_text else _sources_markdown(sources)
         if answer_text or leftovers:
-            messages.append(_message("assistant", answer_text, timestamp=timestamp, msg_id=response_id, attachments=leftovers))
+            messages.append(_message("assistant", answer_text, timestamp=timestamp, msg_id=response_id, attachments=leftovers, sources=sources))
     title = str(title).strip()
     if not title or len(title) > 120 or title.startswith("{"):
         # Share-page titles for image chats are the raw prompt JSON; derive a short title instead.
@@ -1265,6 +1381,9 @@ def verify_conversation(data: Any) -> list[str]:
         atts = msg.get("attachments", [])
         if not isinstance(atts, list) or any(not isinstance(a, dict) or not {"kind", "name", "url", "ref"} <= set(a) for a in atts):
             problems.append(f"messages[{i}].attachments malformed")
+        srcs = msg.get("sources", [])
+        if not isinstance(srcs, list) or any(not isinstance(s, dict) or not {"n", "label", "url"} <= set(s) for s in srcs):
+            problems.append(f"messages[{i}].sources malformed")
     findings = data.get("findings", [])
     if not isinstance(findings, list) or any(not isinstance(f, dict) or "code" not in f or "message" not in f for f in findings):
         problems.append("findings malformed")

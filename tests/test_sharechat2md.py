@@ -414,5 +414,43 @@ class ArchiveSchemaTests(unittest.TestCase):
             self.assertEqual(m.main(["verify"]), 2)
 
 
+class CitationsTests(unittest.TestCase):
+    def test_chatgpt_numbered_refs_dedupe_and_sources(self):
+        refs = [
+            {"matched_text": "alpha", "name": "Alpha Site", "items": [{"url": "https://a.example/1"}]},
+            {"matched_text": "beta", "name": "Alpha Again", "items": [{"url": "https://a.example/1"}]},
+            {"matched_text": "gamma", "name": "Gamma", "safe_urls": ["https://g.example/9"]},
+        ]
+        text, sources = m._apply_chatgpt_references("alpha then beta then gamma", refs)
+        self.assertIn("[[1]](https://a.example/1)", text)
+        self.assertIn("[[2]](https://g.example/9)", text)
+        self.assertEqual([(s["n"], s["url"]) for s in sources], [(1, "https://a.example/1"), (2, "https://g.example/9")])
+        self.assertIn("1. [Alpha Site](https://a.example/1)", m._sources_markdown(sources))
+
+    def test_chatgpt_ref_label_cleaned(self):
+        refs = [{"matched_text": "alpha", "name": "([Some Title](https://t.example/x))", "items": [{"url": "https://t.example/x"}]}]
+        _, sources = m._apply_chatgpt_references("alpha", refs)
+        self.assertEqual(sources[0]["label"], "Some Title")
+
+    def test_claude_web_search_sources(self):
+        snap = {"snapshot_name": "S", "chat_messages": [
+            {"sender": "human", "uuid": "h", "content": [{"type": "text", "text": "q"}], "attachments": [], "files": []},
+            {"sender": "assistant", "uuid": "a", "content": [
+                {"type": "tool_result", "name": "web_search", "content": [
+                    {"type": "knowledge", "title": "Example Result", "url": "https://ex.example/r", "text": "excerpt text here"}]},
+                {"type": "text", "text": "answer", "citations": [{"url": "https://ex.example/r", "title": "Dup"}]},
+            ], "attachments": [], "files": []}]}
+        conv = m._extract_claude(m.detect_share_url("https://claude.ai/share/u1"), _FakeClaudeClient(snap))
+        asst = conv["messages"][1]
+        self.assertEqual(len(asst["sources"]), 1)  # deduped across tool_result + block citations
+        self.assertIn("**Sources:**", asst["content"])
+        self.assertIn("https://ex.example/r", asst["content"])
+
+    def test_gemini_sources_from_candidate(self):
+        candidate = ["r1", ["the answer"], None, None, ["A Great Source", "https://great.example/article"], 0]
+        sources = m._gemini_sources_from_answer([[candidate]])
+        self.assertEqual([(s["label"], s["url"]) for s in sources], [("A Great Source", "https://great.example/article")])
+
+
 if __name__ == "__main__":
     unittest.main()
