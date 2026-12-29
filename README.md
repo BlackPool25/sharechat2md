@@ -9,9 +9,9 @@
 <h1 align="center">sharechat2md</h1>
 
 <p align="center">
-  <strong>Public ChatGPT · Claude · Gemini share links → clean, complete Markdown</strong><br>
-  Full conversation, properly labelled User / Assistant turns — with images, audio,<br>
-  uploaded files and artifacts preserved. No browser. No login. No dependencies.
+  <strong>Public ChatGPT · Claude · Gemini share links → Markdown</strong><br>
+  User/Assistant conversation in order, including images, audio, uploaded<br>
+  files and artifacts. No browser, no login, no third-party dependencies.
 </p>
 
 <p align="center">
@@ -67,14 +67,14 @@ exact path, `-o -` for stdout.
   preserved, ChatGPT citation refs resolved to real links.
 - **Visualisations & media preserved** — generated charts/images (Gemini
   placeholders are replaced with the real image URLs), user-uploaded images,
-  audio (voice notes/recordings as 🎙️ embeds) and files, ChatGPT generated
+  audio (voice notes/recordings, embedded as audio attachments) and files, ChatGPT generated
   downloads, and Claude artifacts / created files as fenced code blocks.
-- **Offline-ready assets** — `--download-assets` downloads http(s) media into
+- **Local asset downloads** — `--download-assets` downloads http(s) media into
   `<chat>_assets/` and rewrites the Markdown to local paths; embedded data-URI
   images are always saved as files when writing to disk.
 - **No browser, no login, no keys** — reads the same undocumented JSON endpoints
   the share pages use, endpoint-first with an HTML fallback for ChatGPT.
-- **Faithful, not noisy** — system/tool/reasoning traffic and regenerated
+- **Visible conversation only** — system/tool/reasoning traffic and regenerated
   alternate branches are excluded; unknown block types degrade to a visible
   placeholder note instead of crashing or silently vanishing.
 - **Batch & scriptable** — multiple URLs per run, Markdown or normalized JSON,
@@ -129,13 +129,12 @@ linked relatively, so the `.md` stays self-contained offline:
 
 ```markdown
 ![10355867955356646728.png](my-chat_assets/01-10355867955356646728.png)
-🎙️ Audio: [voice-note.m4a](my-chat_assets/02-voice-note.m4a)
 ```
 
 ## Usage
 
 ```
-sharechat2md <url> [<url> ...] [-o PATH | -o -] [--format markdown|json] [--pretty] [--download-assets]
+sharechat2md <url> [<url> ...] [-o PATH | -o -] [--format markdown|json] [--pretty] [--download-assets] [--timeout SECONDS]
 ```
 
 | Option | Default | Description |
@@ -144,9 +143,10 @@ sharechat2md <url> [<url> ...] [-o PATH | -o -] [--format markdown|json] [--pret
 | `-o, --output` | auto-named file | Exact output path (overwrites); `-o -` prints to stdout. Single-URL only |
 | `--format` | `markdown` | `markdown` or normalized `json` (`service`, `title`, `messages[]` with `role/content/timestamp/model/attachments`) |
 | `--pretty` | off | Pretty-print JSON |
-| `--download-assets` | off | Download http(s) images/audio/files to `<name>_assets/` and link locally |
+| `--download-assets` | off | Download http(s) images/audio/files to `<name>_assets/` and link locally (parallel, with retries) |
+| `--timeout` | `40` | Per-request timeout in seconds |
 
-Exit codes: `0` success · `2` fetch/parse failure (message on stderr, nothing written).
+Exit codes: `0` success · `1` one or more URLs failed (per-URL errors on stderr; batch runs continue past failures and print an `x/y succeeded` summary). Transient HTTP failures (429/5xx, timeouts) are retried automatically.
 
 **File naming:** without `-o`, the file is `<title-slug>.md` (or `.json`) in the
 current directory; collisions get `-2`, `-3`, … — existing files are never replaced.
