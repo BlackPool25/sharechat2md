@@ -370,5 +370,49 @@ class EfficiencyTests(unittest.TestCase):
         self.assertEqual(m.main(["not-a-share-url"]), 1)
 
 
+class ArchiveSchemaTests(unittest.TestCase):
+    def _conv(self):
+        snap = {"snapshot_name": "S", "chat_messages": [
+            {"sender": "human", "uuid": "h", "content": [{"type": "text", "text": "hi"}], "attachments": [], "files": []},
+            {"sender": "assistant", "uuid": "a", "content": [{"type": "text", "text": "yo"}], "attachments": [], "files": []}]}
+        return m._extract_claude(m.detect_share_url("https://claude.ai/share/u1"), _FakeClaudeClient(snap))
+
+    def test_schema_fields_present(self):
+        conv = self._conv()
+        self.assertEqual(conv["schema_version"], 1)
+        self.assertIn("retrieved_at", conv)
+        self.assertIsInstance(conv["findings"], list)
+
+    def test_withheld_asset_finding(self):
+        data = chatgpt_backend_fixture()
+        entries = m._chatgpt_linear_from_mapping(data)
+        msgs = m._chatgpt_messages_from_linear({**data, "linear_conversation": entries})
+        conv = m._conversation("chatgpt", m.detect_share_url("https://chatgpt.com/share/x"), "T", msgs)
+        codes = {f["code"] for f in conv["findings"]}
+        self.assertIn("asset_without_url", codes)
+
+    def test_verify_ok_and_failures(self):
+        conv = self._conv()
+        self.assertEqual(m.verify_conversation(conv), [])
+        bad = dict(conv, schema_version=99)
+        self.assertTrue(any("schema_version" in p for p in m.verify_conversation(bad)))
+        bad2 = dict(conv, messages=[])
+        self.assertTrue(m.verify_conversation(bad2))
+        bad3 = json.loads(json.dumps(conv))
+        bad3["messages"][0]["role"] = "robot"
+        self.assertTrue(m.verify_conversation(bad3))
+
+    def test_verify_cli(self):
+        conv = self._conv()
+        with tempfile.TemporaryDirectory() as td:
+            good = Path(td) / "good.json"
+            good.write_text(json.dumps(conv), encoding="utf-8")
+            bad = Path(td) / "bad.json"
+            bad.write_text('{"schema_version": 42}', encoding="utf-8")
+            self.assertEqual(m.main(["verify", str(good)]), 0)
+            self.assertEqual(m.main(["verify", str(bad)]), 1)
+            self.assertEqual(m.main(["verify"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

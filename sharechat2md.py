@@ -351,16 +351,36 @@ def _message(
     }
 
 
-def _conversation(service: str, parsed: ParsedShareUrl, title: str, messages: list[dict[str, Any]], metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+SCHEMA_VERSION = 1
+
+
+def _conversation(
+    service: str,
+    parsed: ParsedShareUrl,
+    title: str,
+    messages: list[dict[str, Any]],
+    metadata: dict[str, Any] | None = None,
+    findings: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
     if not messages:
         raise ShareExtractError("no visible user/final assistant messages found")
+    all_findings: list[dict[str, str]] = list(findings or [])
+    for msg in messages:
+        for att in msg.get("attachments") or []:
+            if att.get("ref") and not att.get("url"):
+                all_findings.append({"code": "asset_without_url", "message": f"attachment '{att.get('name')}' has no public URL (ref: {att.get('ref')})"})
+        if re.search(r"_\[[^\]]*part[^\]]*\]", str(msg.get("content") or "")):
+            all_findings.append({"code": "unknown_content_block", "message": f"unknown content block kept as placeholder in {msg.get('role')} message {msg.get('id')}"})
     return {
+        "schema_version": SCHEMA_VERSION,
         "service": service,
         "share_id": parsed.share_id,
         "source_url": parsed.url,
         "title": title or parsed.share_id,
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
         "messages": messages,
         "metadata": metadata or {},
+        "findings": all_findings,
     }
 
 
@@ -704,6 +724,7 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
     if not isinstance(raw_messages, list):
         raise ShareExtractError("Claude snapshot messages were not found")
     messages: list[dict[str, Any]] = []
+    findings: list[dict[str, str]] = []
     for raw in raw_messages:
         if not isinstance(raw, dict):
             continue
@@ -752,6 +773,7 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
                     note += f" — {desc}" if desc else ""
                     note += " (source not included in the public share snapshot)._"
                     chunks.append(note)
+                    findings.append({"code": "artifact_source_redacted", "message": f"artifact '{title}' source not included in public snapshot"})
                     continue
                 ext = Path(title).suffix.lower()
                 lang = _EXT_LANG.get(ext) or ("jsx" if ("import React" in code or "useState" in code) else "html" if code.lstrip().lower().startswith(("<!doctype", "<html", "<div", "<svg")) else "")
@@ -791,7 +813,7 @@ def _extract_claude(parsed: ParsedShareUrl, client: HttpClient) -> dict[str, Any
         text = "\n\n".join(chunks).strip()
         if text or attachments:
             messages.append(_message(role, text, timestamp=_iso_time(raw.get("created_at")), msg_id=raw.get("uuid"), model=raw.get("model") if role == "assistant" else None, attachments=attachments))
-    return _conversation("claude", parsed, str(data.get("snapshot_name") or parsed.share_id), messages, {"conversation_uuid": data.get("conversation_uuid"), "raw_api_url": api_url})
+    return _conversation("claude", parsed, str(data.get("snapshot_name") or parsed.share_id), messages, {"conversation_uuid": data.get("conversation_uuid"), "raw_api_url": api_url}, findings=findings)
 
 
 def _extract_wiz_value(raw_html: str, key: str) -> str:
@@ -1197,6 +1219,7 @@ def _write_one(
         asset_map, warnings = prepare_assets(conversation, client=client, md_path=out_path, download=download_assets)
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
+            conversation.setdefault("findings", []).append({"code": "asset_download_failed", "message": warning})
     text = to_json_text(conversation, pretty=pretty) if fmt == "json" else to_markdown(conversation, asset_map=asset_map)
     if out_path is None:
         try:
@@ -1215,7 +1238,62 @@ def _write_one(
     return out_path
 
 
-def main(argv: list[str] | None = None) -> int:
+def verify_conversation(data: Any) -> list[str]:
+    """Return a list of problems with an archive dict ([] means valid)."""
+    problems: list[str] = []
+    if not isinstance(data, dict):
+        return ["top level is not a JSON object"]
+    if data.get("schema_version") != SCHEMA_VERSION:
+        problems.append(f"unsupported schema_version: {data.get('schema_version')!r} (expected {SCHEMA_VERSION})")
+    for field in ("service", "share_id", "source_url", "title"):
+        if not isinstance(data.get(field), str) or not data.get(field):
+            problems.append(f"missing or invalid field: {field}")
+    if data.get("service") not in {*_SERVICE_LABEL, "grok"}:
+        problems.append(f"unknown service: {data.get('service')!r}")
+    messages = data.get("messages")
+    if not isinstance(messages, list) or not messages:
+        problems.append("messages must be a non-empty list")
+        messages = []
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            problems.append(f"messages[{i}] is not an object")
+            continue
+        if msg.get("role") not in {"user", "assistant"}:
+            problems.append(f"messages[{i}].role invalid: {msg.get('role')!r}")
+        if not isinstance(msg.get("content"), str):
+            problems.append(f"messages[{i}].content must be a string")
+        atts = msg.get("attachments", [])
+        if not isinstance(atts, list) or any(not isinstance(a, dict) or not {"kind", "name", "url", "ref"} <= set(a) for a in atts):
+            problems.append(f"messages[{i}].attachments malformed")
+    findings = data.get("findings", [])
+    if not isinstance(findings, list) or any(not isinstance(f, dict) or "code" not in f or "message" not in f for f in findings):
+        problems.append("findings malformed")
+    return problems
+
+
+def _verify_main(args: list[str]) -> int:
+    if not args:
+        print("usage: sharechat2md verify <archive.json> [<archive.json> ...]", file=sys.stderr)
+        return 2
+    failures = 0
+    for name in args:
+        try:
+            data = json.loads(Path(name).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            failures += 1
+            print(f"{name}: FAIL ({exc})", file=sys.stderr)
+            continue
+        problems = verify_conversation(data)
+        if problems:
+            failures += 1
+            print(f"{name}: FAIL ({'; '.join(problems)})", file=sys.stderr)
+        else:
+            n_findings = len(data.get("findings") or [])
+            print(f"{name}: OK ({data.get('service')}, {len(data.get('messages') or [])} messages, {n_findings} findings)")
+    return 1 if failures else 0
+
+
+def _main_urls(argv: list[str]) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(
@@ -1248,6 +1326,13 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.urls) > 1:
         print(f"{len(args.urls) - failures}/{len(args.urls)} URLs succeeded", file=sys.stderr)
     return 1 if failures else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:]) if argv is None else list(argv)
+    if args and args[0] == "verify":
+        return _verify_main(args[1:])
+    return _main_urls(args)
 
 
 if __name__ == "__main__":
