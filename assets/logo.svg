@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="sharechat2md logo">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b1d0f"/>
+      <stop offset="1" stop-color="#120d08"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e8bc6e"/>
+      <stop offset="1" stop-color="#c98f2e"/>
+    </linearGradient>
+    <linearGradient id="doc" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdf6e9"/>
+      <stop offset="1" stop-color="#efe3cc"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)" stroke="#d4a24e" stroke-opacity=".45" stroke-width="6"/>
+
+  <!-- amber chat bubble -->
+  <g transform="rotate(-5 180 170)">
+    <rect x="82" y="98" width="212" height="118" rx="36" fill="url(#amber)"/>
+    <path d="M122 202 L110 252 L180 208 Z" fill="#d9a441"/>
+    <circle cx="145" cy="157" r="13" fill="#18120c"/>
+    <circle cx="188" cy="157" r="13" fill="#18120c"/>
+    <circle cx="231" cy="157" r="13" fill="#18120c"/>
+  </g>
+
+  <!-- document -->
+  <g transform="rotate(3 320 300)">
+    <rect x="196" y="176" width="248" height="252" rx="22" fill="url(#doc)"/>
+    <rect x="228" y="210" width="128" height="22" rx="8" fill="#3a2c17"/>
+    <rect x="228" y="256" width="184" height="14" rx="7" fill="#b3a37f"/>
+    <rect x="228" y="284" width="158" height="14" rx="7" fill="#c9b995"/>
+    <rect x="228" y="312" width="172" height="14" rx="7" fill="#b3a37f"/>
+    <rect x="228" y="350" width="184" height="52" rx="11" fill="#241a10"/>
+    <rect x="246" y="370" width="104" height="11" rx="5.5" fill="#d4a24e"/>
+  </g>
+
+  <!-- teal download badge -->
+  <circle cx="404" cy="400" r="52" fill="#4ec9b0" stroke="#18120c" stroke-width="8"/>
+  <path d="M404 366 v48 M382 392 l22 24 22-24" fill="none" stroke="#18120c" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
