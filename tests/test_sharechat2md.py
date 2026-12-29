@@ -471,13 +471,13 @@ class ThinkingToolsTests(unittest.TestCase):
         msgs = m._chatgpt_messages_from_linear(data)
         asst = msgs[-1]
         self.assertIn("deep plan", asst["thinking"])
-        self.assertEqual(asst["tools"][0]["name"], "code")
+        self.assertTrue(asst["tools"][0]["name"].startswith("code"))
         self.assertEqual(asst["tools"][0]["result"], "saved chart")
         md_default = m.to_markdown({"service": "chatgpt", "share_id": "x", "source_url": "u", "title": "T", "messages": msgs})
         self.assertNotIn("deep plan", md_default)
         md_full = m.to_markdown({"service": "chatgpt", "share_id": "x", "source_url": "u", "title": "T", "messages": msgs}, include_thinking=True, include_tools=True)
         self.assertIn("<summary>Thinking</summary>", md_full)
-        self.assertIn("**Tool `code`**", md_full)
+        self.assertIn("**Tool `code:python`**", md_full)
 
     def test_claude_thinking_block_and_tool_pairing(self):
         snap = {"snapshot_name": "S", "chat_messages": [
