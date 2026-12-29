@@ -17,6 +17,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+">
+  <a href="https://pypi.org/project/sharechat2md/"><img src="https://img.shields.io/pypi/v/sharechat2md?logo=pypi&logoColor=white" alt="PyPI: sharechat2md"></a>
   <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="Dependencies: none (stdlib only)">
   <img src="https://img.shields.io/badge/providers-ChatGPT%20%C2%B7%20Claude%20%C2%B7%20Gemini%20%C2%B7%20Grok-orange" alt="Providers: ChatGPT, Claude, Gemini, Grok">
   <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey" alt="Platform: Linux, macOS, Windows">
@@ -43,15 +44,15 @@ no runtime dependencies on any platform.
 
 ```bash
 # Recommended: isolated app install (Linux, macOS, Windows PowerShell alike)
-pipx install git+https://github.com/BlackPool25/sharechat2md.git
-# or: uv tool install git+https://github.com/BlackPool25/sharechat2md.git
+pipx install sharechat2md
+# or: uv tool install sharechat2md
 
 # Or into the current venv / environment:
-python -m pip install git+https://github.com/BlackPool25/sharechat2md.git
+python -m pip install sharechat2md
 
-# From a clone:
-git clone https://github.com/BlackPool25/sharechat2md.git
-python -m pip install .          # or: uv tool install .
+# Alternatives: latest GitHub main, a pinned release tag, or a local clone
+python -m pip install git+https://github.com/BlackPool25/sharechat2md.git@v1.0.0
+git clone https://github.com/BlackPool25/sharechat2md.git && python -m pip install .
 ```
 
 This puts a `sharechat2md` command on your PATH (`sharechat2md.exe` on Windows).
