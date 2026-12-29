@@ -55,6 +55,8 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any, Literal
 
+__version__ = "1.0.0"
+
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -2189,6 +2191,7 @@ def _main_urls(argv: list[str]) -> int:
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
     parser.add_argument("--download-assets", action="store_true", help="Download http(s) image/audio/file attachments into <name>_assets/ and link locally (data: attachments are always saved when writing a file)")
     parser.add_argument("--timeout", type=float, default=40.0, help="Per-request timeout in seconds (default: 40)")
+    parser.add_argument("--version", action="version", version=f"sharechat2md {__version__}", help="Show version and exit")
     parser.add_argument("--include-thinking", action="store_true", help="Render provider reasoning summaries in Markdown 'Thinking' sections (always preserved in JSON)")
     parser.add_argument("--include-tools", action="store_true", help="Render non-artifact tool calls/results in Markdown (always preserved in JSON)")
     parser.add_argument("--from-file", metavar="PATH", help="Reparse a saved payload file (see --save-html) instead of fetching; the URL still sets provider/provenance. Single URL only")

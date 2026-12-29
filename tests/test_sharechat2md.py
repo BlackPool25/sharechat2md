@@ -771,5 +771,16 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("browser capture", conv["findings"][0]["message"])
 
 
+class PackagingTests(unittest.TestCase):
+    def test_version_flag(self):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                m.main(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn(m.__version__, buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
