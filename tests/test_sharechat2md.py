@@ -611,5 +611,70 @@ class GrokTests(unittest.TestCase):
         self.assertEqual(m.verify_conversation(conv), [])
 
 
+def _sample_conv():
+    return {
+        "schema_version": 1, "service": "claude", "share_id": "u1", "source_url": "https://claude.ai/share/u1",
+        "title": "Orig Title", "retrieved_at": None, "metadata": {}, "findings": [],
+        "messages": [
+            {"role": "user", "content": "q", "timestamp": None, "id": "h", "model": None, "attachments": [], "sources": [], "thinking": "", "tools": []},
+            {"role": "assistant", "content": "here:\n\n### app.py\n\n```python\nprint('x')\n```\n\n```text\nplain note\n```", "timestamp": None, "id": "a", "model": None, "attachments": [], "sources": [], "thinking": "", "tools": []},
+        ],
+    }
+
+
+class ExtrasATests(unittest.TestCase):
+    def test_frontmatter(self):
+        md = m.to_markdown(_sample_conv(), frontmatter=True)
+        self.assertTrue(md.startswith("---\n"))
+        self.assertIn('service: claude', md)
+        self.assertIn('title: "Orig Title"', md)
+
+    def test_extract_code_blocks_named_and_snippets(self):
+        conv = _sample_conv()
+        conv["messages"][1]["tools"] = [
+            {"name": "code", "input": "plot(x)", "result": ""},
+            {"name": "bash_tool", "input": '{"command": "ls -la"}', "result": ""},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "code"
+            n = m.extract_code_blocks(conv, target)
+            names = sorted(p.name for p in target.iterdir())
+        self.assertEqual(n, 4)
+        self.assertTrue(any(name.endswith(".sh") for name in names), names)
+        self.assertTrue(any(name.endswith("app.py") for name in names), names)
+        self.assertTrue(any(name.endswith("txt") for name in names), names)
+
+    def test_write_one_title_override_and_output_dir(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            outdir = Path(td) / "out"
+            with patch.object(m, "extract_share", lambda url, client=None, save_raw=None: _sample_conv()):
+                written = m._write_one("https://claude.ai/share/u1", output=None, fmt="markdown", pretty=False, download_assets=False, client=m.HttpClient(), output_dir=str(outdir), title_override="My Title", frontmatter=True)
+            self.assertEqual(written.parent, outdir)
+            self.assertEqual(written.name, "my-title.md")
+            self.assertIn("# My Title", written.read_text(encoding="utf-8"))
+
+    def test_inspect_and_quiet_main(self):
+        import contextlib, io, os
+        from unittest.mock import patch
+        with patch.object(m, "extract_share", lambda url, client=None, save_raw=None: _sample_conv()):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(m.main(["inspect", "https://claude.ai/share/u1"]), 0)
+            self.assertIn("2 messages (1 user, 1 assistant)", buf.getvalue())
+            with tempfile.TemporaryDirectory() as td:
+                old = os.getcwd()
+                os.chdir(td)
+                try:
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc = m.main(["-q", "https://claude.ai/share/u1"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(err.getvalue(), "")
+                    self.assertTrue((Path(td) / "orig-title.md").exists())
+                finally:
+                    os.chdir(old)
+
+
 if __name__ == "__main__":
     unittest.main()

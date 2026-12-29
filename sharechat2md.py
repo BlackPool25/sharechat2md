@@ -687,7 +687,8 @@ def _chatgpt_messages_from_linear(data: dict[str, Any]) -> list[dict[str, Any]]:
                     pending_tools.append({"name": "execution_output", "input": "", "result": out_text})
             else:
                 code_text = content.get("text") if isinstance(content.get("text"), str) else ""
-                pending_tools.append({"name": "code", "input": code_text, "result": ""})
+                lang = content.get("language") if isinstance(content.get("language"), str) else ""
+                pending_tools.append({"name": f"code:{lang}" if lang and lang != "unknown" else "code", "input": code_text, "result": ""})
             continue
         if role == "user" and content_type in {"text", "multimodal_text"}:
             text, attachments = _chatgpt_parts_to_md(content.get("parts"))
@@ -1569,10 +1570,24 @@ def to_markdown(
     asset_map: dict[str, str] | None = None,
     include_thinking: bool = False,
     include_tools: bool = False,
+    frontmatter: bool = False,
 ) -> str:
     asset_map = asset_map or {}
     title = str(conversation.get("title") or conversation["share_id"]).replace("\n", " ").strip()
-    lines = [
+    lines: list[str] = []
+    if frontmatter:
+        lines = [
+            "---",
+            f"title: {json.dumps(title, ensure_ascii=False)}",
+            f"service: {conversation['service']}",
+            f"source: {json.dumps(str(conversation['source_url']), ensure_ascii=False)}",
+            f"share_id: {json.dumps(str(conversation['share_id']), ensure_ascii=False)}",
+            f"exported: {date.today().isoformat()}",
+            f"messages: {len(conversation.get('messages') or [])}",
+            "---",
+            "",
+        ]
+    lines += [
         f"# {title}",
         "",
         f"> Source: {conversation['source_url']}",
@@ -1614,6 +1629,71 @@ def to_json_text(conversation: dict[str, Any], *, pretty: bool = False) -> str:
     return json.dumps(conversation, ensure_ascii=False, indent=2 if pretty else None)
 
 
+_LANG_EXT = {"python": "py", "py": "py", "javascript": "js", "js": "js", "typescript": "ts", "ts": "ts", "jsx": "jsx", "tsx": "tsx", "html": "html", "json": "json", "css": "css", "markdown": "md", "md": "md", "svg": "svg", "xml": "xml", "bash": "sh", "sh": "sh", "shell": "sh", "csv": "csv", "rust": "rs", "go": "go", "java": "java", "c": "c", "cpp": "cpp", "c++": "cpp", "sql": "sql", "yaml": "yml", "yml": "yml", "text": "txt", "txt": "txt", "ruby": "rb", "php": "php", "lua": "lua", "r": "r"}
+
+
+def extract_code_blocks(conversation: dict[str, Any], code_dir: Path) -> int:
+    """Write assistant fenced blocks to snippet files; artifact headings name the file. Returns count."""
+    code_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    pattern = re.compile(r"(?:^###[ \t]+(?P<title>[^\n]+)\n\n)?^(?P<fence>`{3,})(?P<lang>[^\n]*)\n(?P<code>.*?)^(?P=fence)[ \t]*$", re.M | re.S)
+    for message in conversation.get("messages") or []:
+        if message.get("role") != "assistant":
+            continue
+        for match in pattern.finditer(str(message.get("content") or "")):
+            lang = match.group("lang").strip().split()[0] if match.group("lang").strip() else ""
+            ext = _LANG_EXT.get(lang.lower(), re.sub(r"[^a-z0-9]", "", lang.lower())[:10] or "txt")
+            title = (match.group("title") or "").strip()
+            if title and "." in title:
+                dest_name = _safe_asset_name(count + 1, Path(title).name, f"snippet.{ext}")
+                if Path(dest_name).suffix.lower() not in {f".{ext}"} and ext in {"html", "py", "js", "ts"}:
+                    dest_name = Path(dest_name).with_suffix(f".{ext}").name
+            elif title:
+                dest_name = _safe_asset_name(count + 1, f"{title}.{ext}", f"snippet.{ext}")
+            else:
+                dest_name = _safe_asset_name(count + 1, f"snippet.{ext}", f"snippet.{ext}")
+            dest = code_dir / dest_name
+            if dest.is_symlink():
+                dest.unlink()
+            dest.write_text(match.group("code"), encoding="utf-8")
+            count += 1
+    # Tool inputs that are themselves code (ChatGPT interpreter, shell commands).
+    for message in conversation.get("messages") or []:
+        if message.get("role") != "assistant":
+            continue
+        for tool in message.get("tools") or []:
+            if not isinstance(tool, dict):
+                continue
+            raw_input = str(tool.get("input") or "").strip()
+            if not raw_input:
+                continue
+            code_text, ext = "", "txt"
+            if isinstance(tool.get("name"), str) and (tool["name"] == "code" or tool["name"].startswith("code:")):
+                code_text = raw_input
+                ext = _LANG_EXT.get(tool["name"][5:], "py") if ":" in tool["name"] else "py"
+            else:
+                try:
+                    parsed_input = json.loads(raw_input)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    parsed_input = None
+                if isinstance(parsed_input, dict):
+                    for key, key_ext in (("command", "sh"), ("file_text", "txt"), ("code", "txt")):
+                        if isinstance(parsed_input.get(key), str) and parsed_input[key].strip():
+                            body = parsed_input[key]
+                            ext = Path(str(parsed_input.get("path") or "")).suffix.lstrip(".") or key_ext
+                            code_text = body
+                            break
+            if not code_text.strip():
+                continue
+            dest_name = _safe_asset_name(count + 1, f"snippet.{ext}", f"snippet.{ext}")
+            dest = code_dir / dest_name
+            if dest.is_symlink():
+                dest.unlink()
+            dest.write_text(code_text, encoding="utf-8")
+            count += 1
+    return count
+
+
 def _sanitize_text(text: str) -> str:
     return re.sub(r"[\ud800-\udfff]", "�", text)
 
@@ -1652,11 +1732,19 @@ def _write_one(
     include_tools: bool = False,
     from_file: str | None = None,
     save_html: str | None = None,
+    frontmatter: bool = False,
+    output_dir: str | None = None,
+    title_override: str | None = None,
+    extract_code: bool = False,
+    code_dir: str | None = None,
 ) -> Path | None:
     if from_file is not None:
         conversation = extract_from_file(url, Path(from_file).expanduser())
     else:
         conversation = extract_share(url, client=client, save_raw=Path(save_html).expanduser() if save_html else None)
+    if title_override:
+        conversation.setdefault("metadata", {})["original_title"] = conversation.get("title")
+        conversation["title"] = title_override
     suffix = ".json" if fmt == "json" else ".md"
     stdout_mode = output == "-"
     exclusive = False
@@ -1666,18 +1754,22 @@ def _write_one(
     elif stdout_mode:
         out_path = None
     else:
-        out_path = unique_path(Path.cwd(), slugify(str(conversation["title"]), str(conversation["share_id"])), suffix)
+        directory = Path(output_dir).expanduser() if output_dir else Path.cwd()
+        directory.mkdir(parents=True, exist_ok=True)
+        out_path = unique_path(directory, slugify(str(conversation["title"]), str(conversation["share_id"])), suffix)
         exclusive = True
 
     if download_assets and (fmt != "markdown" or out_path is None):
         print("warning: --download-assets ignored (only applies when writing a Markdown file)", file=sys.stderr)
+    if extract_code and (fmt != "markdown" or out_path is None):
+        print("warning: --extract-code ignored (only applies when writing a Markdown file)", file=sys.stderr)
     asset_map: dict[str, str] = {}
     if out_path is not None and fmt == "markdown":
         asset_map, warnings = prepare_assets(conversation, client=client, md_path=out_path, download=download_assets)
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
             conversation.setdefault("findings", []).append({"code": "asset_download_failed", "message": warning})
-    text = to_json_text(conversation, pretty=pretty) if fmt == "json" else to_markdown(conversation, asset_map=asset_map, include_thinking=include_thinking, include_tools=include_tools)
+    text = to_json_text(conversation, pretty=pretty) if fmt == "json" else to_markdown(conversation, asset_map=asset_map, include_thinking=include_thinking, include_tools=include_tools, frontmatter=frontmatter)
     if out_path is None:
         try:
             sys.stdout.reconfigure(errors="replace")
@@ -1692,6 +1784,10 @@ def _write_one(
                 pass
         return None
     _atomic_write(out_path, text, exclusive=exclusive)
+    if extract_code and fmt == "markdown":
+        target = Path(code_dir).expanduser() if code_dir else out_path.parent / f"{out_path.stem}_code"
+        written = extract_code_blocks(conversation, target)
+        print(f"extracted {written} code snippet(s) to {target}", file=sys.stderr)
     return out_path
 
 
@@ -1758,6 +1854,26 @@ def _verify_main(args: list[str]) -> int:
     return 1 if failures else 0
 
 
+def _inspect_main(args: list[str]) -> int:
+    if not args:
+        print("usage: sharechat2md inspect <url> [<url> ...]", file=sys.stderr)
+        return 2
+    failures = 0
+    for url in args:
+        try:
+            conv = extract_share(url)
+        except (ShareExtractError, OSError, UnicodeError) as exc:
+            failures += 1
+            print(f"{url}: error: {exc}", file=sys.stderr)
+            continue
+        msgs = conv.get("messages") or []
+        users = sum(1 for x in msgs if x.get("role") == "user")
+        atts = sum(len(x.get("attachments") or []) for x in msgs)
+        srcs = sum(len(x.get("sources") or []) for x in msgs)
+        print(f"{url}: {conv.get('service')} '{conv.get('title')}' — {len(msgs)} messages ({users} user, {len(msgs) - users} assistant), {atts} attachments, {srcs} sources, {len(conv.get('findings') or [])} findings")
+    return 1 if failures else 0
+
+
 def _main_urls(argv: list[str]) -> int:
     import argparse
 
@@ -1775,6 +1891,12 @@ def _main_urls(argv: list[str]) -> int:
     parser.add_argument("--include-tools", action="store_true", help="Render non-artifact tool calls/results in Markdown (always preserved in JSON)")
     parser.add_argument("--from-file", metavar="PATH", help="Reparse a saved payload file (see --save-html) instead of fetching; the URL still sets provider/provenance. Single URL only")
     parser.add_argument("--save-html", metavar="PATH", help="Also save the raw primary payload (ChatGPT backend JSON/HTML, Claude snapshot JSON, Gemini batchexecute response) to PATH for --from-file. Single URL only")
+    parser.add_argument("--frontmatter", action="store_true", help="Prepend YAML frontmatter (title/service/source/share_id/messages) to Markdown output")
+    parser.add_argument("--output-dir", metavar="DIR", help="Write auto-named output into DIR instead of cwd (not with -o)")
+    parser.add_argument("--title", metavar="TITLE", help="Override the conversation title (H1 and filename slug). Single URL only")
+    parser.add_argument("--extract-code", action="store_true", help="Write assistant code blocks to snippet files (see --code-dir)")
+    parser.add_argument("--code-dir", metavar="DIR", help="Directory for --extract-code snippets (default: <output-name>_code next to the Markdown)")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress 'wrote ...' and batch summary messages")
     args = parser.parse_args(argv)
     if args.output == "":
         parser.error("-o/--output must not be empty (use -o - for stdout)")
@@ -1786,17 +1908,21 @@ def _main_urls(argv: list[str]) -> int:
         parser.error("--from-file/--save-html can only be used with a single URL")
     if args.from_file is not None and args.save_html is not None:
         parser.error("--from-file and --save-html cannot be used together")
+    if len(args.urls) > 1 and args.title is not None:
+        parser.error("--title can only be used with a single URL")
+    if args.output is not None and args.output_dir is not None:
+        parser.error("--output-dir cannot be used with -o/--output")
     client = HttpClient(timeout=args.timeout)
     failures = 0
     for url in args.urls:
         try:
-            written = _write_one(url, output=args.output, fmt=args.format, pretty=args.pretty, download_assets=args.download_assets, client=client, include_thinking=args.include_thinking, include_tools=args.include_tools, from_file=args.from_file, save_html=args.save_html)
-            if written is not None:
+            written = _write_one(url, output=args.output, fmt=args.format, pretty=args.pretty, download_assets=args.download_assets, client=client, include_thinking=args.include_thinking, include_tools=args.include_tools, from_file=args.from_file, save_html=args.save_html, frontmatter=args.frontmatter, output_dir=args.output_dir, title_override=args.title, extract_code=args.extract_code or args.code_dir is not None, code_dir=args.code_dir)
+            if written is not None and not args.quiet:
                 print(f"wrote {written}", file=sys.stderr)
         except (ShareExtractError, OSError, UnicodeError) as exc:
             failures += 1
             print(f"error: {url}: {exc}", file=sys.stderr)
-    if len(args.urls) > 1:
+    if len(args.urls) > 1 and not args.quiet:
         print(f"{len(args.urls) - failures}/{len(args.urls)} URLs succeeded", file=sys.stderr)
     return 1 if failures else 0
 
@@ -1805,6 +1931,8 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:]) if argv is None else list(argv)
     if args and args[0] == "verify":
         return _verify_main(args[1:])
+    if args and args[0] == "inspect":
+        return _inspect_main(args[1:])
     return _main_urls(args)
 
 
